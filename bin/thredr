@@ -1,0 +1,51 @@
+#!/bin/sh
+# thredr — super object & library foundry.
+# Top-level dispatcher. Cat this file: it should be obvious.
+set -eu
+
+# Resolve install layout. We support two trees:
+#   dev/checkout:  $THREDR_HOME/libexec/{_common.sh, thredr-*}
+#   installed:     $THREDR_HOME/libexec/thredr/{_common.sh, thredr-*}  (FHS)
+# We detect installed-layout by the presence of the 'thredr' subdir.
+if [ -z "${THREDR_HOME:-}" ]; then
+    bin_dir="$(cd "$(dirname "$0")" && pwd)"
+    THREDR_HOME="$(cd "$bin_dir/.." && pwd)"
+fi
+export THREDR_HOME
+
+if [ -z "${THREDR_LIBEXEC:-}" ]; then
+    if [ -d "$THREDR_HOME/libexec/thredr" ]; then
+        THREDR_LIBEXEC="$THREDR_HOME/libexec/thredr"
+    else
+        THREDR_LIBEXEC="$THREDR_HOME/libexec"
+    fi
+fi
+export THREDR_LIBEXEC
+
+if [ -z "${THREDR_SHARE:-}" ]; then
+    if [ -d "$THREDR_HOME/share/thredr" ]; then
+        THREDR_SHARE="$THREDR_HOME/share/thredr"
+    else
+        THREDR_SHARE="$THREDR_HOME/share"
+    fi
+fi
+export THREDR_SHARE
+
+export THREDR_VERSION="1.0003"
+
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+    -h|--help|help)         exec "$THREDR_LIBEXEC/thredr-help" "$@" ;;
+    -V|--version|version)   printf 'thredr %s\n' "$THREDR_VERSION"; exit 0 ;;
+    *)
+        target="$THREDR_LIBEXEC/thredr-$cmd"
+        if [ ! -x "$target" ]; then
+            printf 'thredr: unknown command: %s\n' "$cmd" >&2
+            printf "Run 'thredr help' to see available commands.\n" >&2
+            exit 64
+        fi
+        exec "$target" "$@"
+        ;;
+esac

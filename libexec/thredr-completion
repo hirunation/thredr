@@ -1,0 +1,257 @@
+#!/bin/sh
+# thredr-completion — emit shell completion scripts.
+#
+#   thredr completion bash   >  /etc/bash_completion.d/thredr
+#   thredr completion zsh    >  "${fpath[1]}/_thredr"
+#   thredr completion fish   >  ~/.config/fish/completions/thredr.fish
+#
+# Each emits a self-contained completion script for one shell. The scripts
+# do not call back into thredr — completion lookups must be fast.
+set -eu
+
+shell="${1:-}"
+case "$shell" in
+    ""|--help|-h)
+        cat <<'EOF'
+Usage: thredr completion <bash|zsh|fish>
+
+Emits a shell completion script to stdout.
+
+Bash:  thredr completion bash > /etc/bash_completion.d/thredr
+       (or:  source <(thredr completion bash)  for the current shell)
+Zsh:   thredr completion zsh > "${fpath[1]}/_thredr"
+Fish:  thredr completion fish > ~/.config/fish/completions/thredr.fish
+EOF
+        exit 0 ;;
+esac
+
+# The command set is inlined in each shell's template below — keeping the
+# templates self-contained so each emitted script needs no runtime context.
+case "$shell" in
+    bash)
+cat <<'BASH'
+# thredr bash completion
+_thredr() {
+    local cur prev words cword
+    _init_completion -n =: 2>/dev/null || {
+        cur="${COMP_WORDS[COMP_CWORD]}"; prev="${COMP_WORDS[COMP_CWORD-1]}"
+        words=("${COMP_WORDS[@]}"); cword=$COMP_CWORD
+    }
+    local top="build cache clean completion demo diff doctor help init inspect link release surface verify --help --version"
+
+    # First arg: command name.
+    if [ "$cword" = "1" ]; then
+        COMPREPLY=( $(compgen -W "$top" -- "$cur") )
+        return 0
+    fi
+
+    local cmd="${words[1]}"
+
+    # Sub-commands per namespace.
+    case "$cmd" in
+        link)
+            if [ "$cword" = "2" ]; then
+                COMPREPLY=( $(compgen -W "object static shared compose wrap restrict split --help" -- "$cur") )
+                return 0
+            fi ;;
+        surface)
+            if [ "$cword" = "2" ]; then
+                COMPREPLY=( $(compgen -W "scan show diff lock verify --help" -- "$cur") )
+                return 0
+            fi ;;
+        cache)
+            if [ "$cword" = "2" ]; then
+                COMPREPLY=( $(compgen -W "stats list prune --help" -- "$cur") )
+                return 0
+            fi ;;
+        completion)
+            if [ "$cword" = "2" ]; then
+                COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+                return 0
+            fi ;;
+    esac
+
+    # Flags by current command.
+    case "$cur" in
+        --*)
+            local flags=""
+            case "$cmd" in
+                build)    flags="--type= --profile= --materials= --output= --name= --version= --no-cache --help" ;;
+                doctor)   flags="--explain --fix --json --help" ;;
+                init)     flags="--name= --dir= --force --help" ;;
+                inspect)  flags="--json --help" ;;
+                surface)  flags="--json --help" ;;
+                verify)   flags="--help" ;;
+                diff)     flags="--strict --help" ;;
+                release)  flags="--output-dir= --version= --include-sig --help" ;;
+                link)
+                    case "${words[2]:-}" in
+                        compose)  flags="--output= --type= --localize= --help" ;;
+                        wrap)     flags="--as-version= --origin= --license= --seal --accept-change --help" ;;
+                        restrict) flags="--surface= --output= --strict --help" ;;
+                        split)    flags="--manifest= --output-dir= --default= --strict --help" ;;
+                        *)        flags="--help" ;;
+                    esac ;;
+            esac
+            COMPREPLY=( $(compgen -W "$flags" -- "$cur") )
+            return 0 ;;
+        --profile=*)
+            cur="${cur#--profile=}"
+            COMPREPLY=( $(compgen -W "default debug freestanding" -- "$cur") )
+            return 0 ;;
+        --type=*)
+            cur="${cur#--type=}"
+            COMPREPLY=( $(compgen -W "object static shared" -- "$cur") )
+            return 0 ;;
+    esac
+
+    # Positional args: files.
+    case "$cmd" in
+        verify|inspect|diff|release)
+            COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0 ;;
+        link)
+            case "${words[2]:-}" in
+                compose|wrap|restrict|split|object|static|shared)
+                    COMPREPLY=( $(compgen -f -- "$cur") )
+                    return 0 ;;
+            esac ;;
+        surface)
+            case "${words[2]:-}" in
+                scan|show|diff|lock|verify)
+                    COMPREPLY=( $(compgen -f -- "$cur") )
+                    return 0 ;;
+            esac ;;
+    esac
+    COMPREPLY=( $(compgen -f -- "$cur") )
+}
+complete -F _thredr thredr
+BASH
+        ;;
+
+    zsh)
+cat <<'ZSH'
+#compdef thredr
+# thredr zsh completion
+
+_thredr() {
+    local -a top
+    top=(
+        'build:compile materials into an artifact'
+        'cache:inspect or prune the global compile cache'
+        'clean:remove .thredr/ state and build outputs'
+        'completion:emit shell completion (bash|zsh|fish)'
+        'demo:run scaffold → build → verify → release in a tmpdir'
+        'diff:compare two artifacts'
+        'doctor:verify toolchain'
+        'help:show help'
+        'init:scaffold a new project'
+        'inspect:read surface + metadata from an artifact'
+        'link:link-layer operations'
+        'release:bundle an artifact for distribution'
+        'surface:symbol surface operations'
+        'verify:re-run build and prove byte-identity'
+        'version:print thredr version'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'thredr command' top
+        return
+    fi
+
+    local cmd=$words[2]
+    case "$cmd" in
+        link)
+            local -a subs
+            subs=( object static shared compose wrap restrict split )
+            if (( CURRENT == 3 )); then
+                _describe -t subcommands 'link subcommand' subs
+            else
+                _files
+            fi
+            ;;
+        surface)
+            local -a subs
+            subs=( scan show diff lock verify )
+            if (( CURRENT == 3 )); then
+                _describe -t subcommands 'surface subcommand' subs
+            else
+                _files
+            fi
+            ;;
+        cache)
+            local -a subs
+            subs=( stats list prune )
+            if (( CURRENT == 3 )); then
+                _describe -t subcommands 'cache subcommand' subs
+            fi
+            ;;
+        completion)
+            local -a shells
+            shells=( bash zsh fish )
+            _describe -t shells 'shell' shells
+            ;;
+        build)
+            _arguments \
+                '--type=[artifact kind]:type:(object static shared)' \
+                '--profile=[build profile]:profile:(default debug freestanding)' \
+                '--materials=[materials dir]:dir:_files -/' \
+                '--output=[output dir]:dir:_files -/' \
+                '--name=[library name]' \
+                '--version=[version]' \
+                '--no-cache[force re-compile]'
+            ;;
+        *)
+            _files
+            ;;
+    esac
+}
+_thredr "$@"
+ZSH
+        ;;
+
+    fish)
+cat <<'FISH'
+# thredr fish completion
+
+# Top-level commands
+complete -c thredr -n '__fish_use_subcommand' -a build      -d 'compile materials into an artifact'
+complete -c thredr -n '__fish_use_subcommand' -a cache      -d 'inspect or prune the compile cache'
+complete -c thredr -n '__fish_use_subcommand' -a clean      -d 'remove .thredr/ state and build outputs'
+complete -c thredr -n '__fish_use_subcommand' -a completion -d 'emit shell completion'
+complete -c thredr -n '__fish_use_subcommand' -a demo       -d 'scaffold + build + verify + release demo'
+complete -c thredr -n '__fish_use_subcommand' -a diff       -d 'compare two artifacts'
+complete -c thredr -n '__fish_use_subcommand' -a doctor     -d 'verify toolchain'
+complete -c thredr -n '__fish_use_subcommand' -a help       -d 'show help'
+complete -c thredr -n '__fish_use_subcommand' -a init       -d 'scaffold a new project'
+complete -c thredr -n '__fish_use_subcommand' -a inspect    -d 'read surface + metadata'
+complete -c thredr -n '__fish_use_subcommand' -a link       -d 'link-layer operations'
+complete -c thredr -n '__fish_use_subcommand' -a release    -d 'bundle an artifact for distribution'
+complete -c thredr -n '__fish_use_subcommand' -a surface    -d 'symbol surface operations'
+complete -c thredr -n '__fish_use_subcommand' -a verify     -d 'prove byte-identity'
+complete -c thredr -n '__fish_use_subcommand' -a version    -d 'print thredr version'
+
+# link sub-commands
+complete -c thredr -n '__fish_seen_subcommand_from link; and __fish_is_nth_token 3' -a 'object static shared compose wrap restrict split'
+
+# surface sub-commands
+complete -c thredr -n '__fish_seen_subcommand_from surface; and __fish_is_nth_token 3' -a 'scan show diff lock verify'
+
+# cache sub-commands
+complete -c thredr -n '__fish_seen_subcommand_from cache; and __fish_is_nth_token 3' -a 'stats list prune'
+
+# completion shells
+complete -c thredr -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'
+
+# build flags
+complete -c thredr -n '__fish_seen_subcommand_from build' -l type     -a 'object static shared'
+complete -c thredr -n '__fish_seen_subcommand_from build' -l profile  -a 'default debug freestanding'
+complete -c thredr -n '__fish_seen_subcommand_from build' -l name     -d 'library name'
+complete -c thredr -n '__fish_seen_subcommand_from build' -l no-cache -d 'force re-compile'
+FISH
+        ;;
+
+    *) printf 'thredr completion: unsupported shell: %s\n' "$shell" >&2
+       printf 'supported: bash zsh fish\n' >&2
+       exit 1 ;;
+esac

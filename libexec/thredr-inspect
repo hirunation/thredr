@@ -1,0 +1,137 @@
+#!/bin/sh
+# thredr-inspect — read surface + metadata from any C artifact.
+#
+# Works on artifacts thredr did NOT build. Reads ELF headers, surface, and
+# (if present) a sibling receipt or SLSA file.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+artifact=""
+json=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --json) json=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr inspect [--json] <artifact>
+
+Reports type, size, sha, surface, soname, build-id, and any thredr metadata.
+  --json   emit machine-readable JSON instead of the human report
+EOF
+            exit 0 ;;
+        --*) _die "inspect: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "inspect: missing artifact argument"
+[ -f "$artifact" ] || _die "inspect: not a file: $artifact"
+
+size=$(_filesize "$artifact")
+sha=$(_sha256 "$artifact")
+
+# Identify the artifact type.
+case "$artifact" in
+    *.super.o) kind="super-object (relocatable ELF)" ;;
+    *.o)       kind="object (relocatable ELF)" ;;
+    *.a)       kind="static archive" ;;
+    *.so|*.so.*) kind="shared library (ELF)" ;;
+    *)         kind="unknown (treating as ELF)" ;;
+esac
+
+soname=""
+buildid=""
+if _have readelf && [ "$kind" != "static archive" ]; then
+    soname=$(readelf -d "$artifact" 2>/dev/null \
+        | awk -F'[][]' '/SONAME/ {print $2}' | head -n1)
+    buildid=$(readelf -n "$artifact" 2>/dev/null \
+        | awk '/Build ID/ {print $NF}' | head -n1)
+fi
+
+surface=$("$THREDR_LIBEXEC/thredr-surface-scan" "$artifact" 2>/dev/null || true)
+surface_count=$(printf '%s' "$surface" | grep -c '^' 2>/dev/null || echo 0)
+
+# Look for sibling metadata.
+sib_dir=".thredr/receipts"
+basen=$(basename "$artifact")
+sibling_receipt=""
+sibling_slsa=""
+[ -f "$sib_dir/$basen.receipt.txt" ] && sibling_receipt="$sib_dir/$basen.receipt.txt"
+[ -f "$sib_dir/$basen.slsa.json"   ] && sibling_slsa="$sib_dir/$basen.slsa.json"
+
+# ----- JSON output -----------------------------------------------------------
+if [ "$json" = "1" ]; then
+    # Emit each symbol as a JSON object, properly escaped. We hand-build the
+    # JSON to avoid pulling in jq as a hard dep.
+    _json_str() {
+        # Escape backslash, doublequote, and control chars in the input.
+        printf '%s' "$1" \
+            | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\r/\\r/g'
+    }
+
+    printf '{'
+    printf '"artifact":"%s",'   "$(_json_str "$artifact")"
+    printf '"kind":"%s",'       "$(_json_str "$kind")"
+    printf '"size":%s,'         "$size"
+    printf '"sha256":"%s",'     "$sha"
+    [ -n "$soname" ]  && printf '"soname":"%s",'   "$(_json_str "$soname")"
+    [ -n "$buildid" ] && printf '"buildId":"%s",'  "$(_json_str "$buildid")"
+    printf '"surfaceCount":%s,' "$surface_count"
+    printf '"surface":['
+    if [ "$surface_count" -gt 0 ]; then
+        first=1
+        printf '%s\n' "$surface" | while IFS=' ' read -r sym type; do
+            [ -z "$sym" ] && continue
+            [ "$first" = "1" ] || printf ','
+            printf '{"name":"%s","type":"%s"}' \
+                "$(_json_str "$sym")" "$(_json_str "$type")"
+            first=0
+        done
+    fi
+    printf ']'
+    if [ -n "$sibling_receipt" ] || [ -n "$sibling_slsa" ]; then
+        printf ',"metadata":{'
+        sep=""
+        if [ -n "$sibling_receipt" ]; then
+            printf '%s"receipt":"%s"' "$sep" "$(_json_str "$sibling_receipt")"
+            sep=","
+        fi
+        if [ -n "$sibling_slsa" ]; then
+            printf '%s"slsa":"%s"'   "$sep" "$(_json_str "$sibling_slsa")"
+        fi
+        printf '}'
+    fi
+    printf '}\n'
+    exit 0
+fi
+
+# ----- output -----------------------------------------------------------------
+printf '\n'
+printf '  %sTHREDR INSPECT%s  %s%s%s\n' \
+    "$_C_BOLD" "$_C_RESET" "$_C_ORANGE" "$artifact" "$_C_RESET"
+printf '\n'
+
+_row() { printf '  %s%-14s%s %s\n' "$_C_DIM" "$1" "$_C_RESET" "$2"; }
+
+_row "kind"     "$kind"
+_row "size"     "$size bytes"
+_row "sha256"   "$sha"
+[ -n "$soname" ]  && _row "soname"   "$soname"
+[ -n "$buildid" ] && _row "build-id" "$buildid"
+_row "surface"  "$surface_count exported symbol(s)"
+
+if [ -n "$sibling_receipt" ] || [ -n "$sibling_slsa" ]; then
+    printf '\n  %sthredr metadata%s\n' "$_C_DIM" "$_C_RESET"
+    [ -n "$sibling_receipt" ] && _row "receipt"  "$sibling_receipt"
+    [ -n "$sibling_slsa" ]    && _row "slsa"     "$sibling_slsa"
+fi
+
+if [ "$surface_count" -gt 0 ]; then
+    printf '\n  %sexported symbols%s\n' "$_C_DIM" "$_C_RESET"
+    printf '%s\n' "$surface" | sed 's/^/    /'
+fi
+printf '\n'

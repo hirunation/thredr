@@ -1,0 +1,66 @@
+#!/bin/sh
+# thredr-clean — remove generated state and build outputs.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+# shellcheck source=thredr-env
+. "$THREDR_LIBEXEC/thredr-env"
+
+# ----- flag parsing -----------------------------------------------------------
+mode="all"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --cache-only) mode="cache" ;;
+        --build-only) mode="build" ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr clean [--cache-only | --build-only]
+
+  default       remove .thredr/, ./build/, and the global cache dir
+  --cache-only  remove caches only (.thredr/cache and the global cache dir)
+  --build-only  remove ./build/ and .thredr/objects, .thredr/receipts
+EOF
+            exit 0 ;;
+        *) _die "clean: unknown flag: $1" ;;
+    esac
+    shift
+done
+
+removed=""
+
+_rm() {
+    if [ -e "$1" ]; then
+        rm -rf "$1"
+        removed="$removed  $1\n"
+    fi
+}
+
+case "$mode" in
+    all)
+        _rm "$THREDR_STATE_DIR"
+        _rm "$THREDR_OUTPUT"
+        _rm "$THREDR_CACHE_DIR"
+        ;;
+    cache)
+        _rm "$THREDR_STATE_DIR/cache"
+        _rm "$THREDR_CACHE_DIR"
+        ;;
+    build)
+        _rm "$THREDR_STATE_DIR/objects"
+        _rm "$THREDR_STATE_DIR/receipts"
+        _rm "$THREDR_OUTPUT"
+        ;;
+esac
+
+if [ -z "$removed" ]; then
+    printf '  %s•%s nothing to clean\n' "$_C_DIM" "$_C_RESET"
+else
+    printf '  %s✓ cleaned%s\n' "$_C_GREEN" "$_C_RESET"
+    printf '%b' "$removed"
+fi

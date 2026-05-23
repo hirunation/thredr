@@ -1,0 +1,118 @@
+#!/bin/sh
+# thredr-receipt-slsa — emit SLSA v1.0 in-toto provenance attestation.
+#
+# https://slsa.dev/spec/v1.0/provenance
+# https://in-toto.io/Statement/v1
+#
+# Output is JSON on stdout AND saved to .thredr/receipts/<artifact>.slsa.json.
+# We use jq for emission — schema-correct, escapes everything, far simpler
+# than hand-rolling JSON in heredocs.
+#
+# When the workspace is a git checkout, the commit SHA + dirty flag + origin
+# URL are embedded under predicate.buildDefinition.resolvedDependencies.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+. "$THREDR_LIBEXEC/_common.sh"
+_have jq || _die "receipt-slsa: jq not found (run 'thredr doctor')"
+
+artifact=""
+build_type="https://thredr.dev/build/v1"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --build-type=*) build_type="${1#--build-type=}" ;;
+        --help|-h)
+            cat <<'HELP'
+Usage: thredr-receipt-slsa [--build-type=URI] <artifact>
+
+Emits a SLSA v1.0 provenance attestation wrapped in an in-toto v1 Statement.
+HELP
+            exit 0 ;;
+        --*) _die "receipt-slsa: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "receipt-slsa: missing artifact argument"
+[ -f "$artifact" ] || _die "receipt-slsa: not a file: $artifact"
+
+digest=$(_sha256 "$artifact")
+started="${THREDR_BUILD_STARTED:-$(_utc_iso)}"
+finished="$(_utc_iso)"
+builder_id="https://github.com/thredr/thredr@${THREDR_VERSION:-dev}"
+profile="${THREDR_PROFILE_LABEL:-${THREDR_PROFILE:-default}}"
+cc_id="${THREDR_CC:-unknown}"
+if _have "$cc_id"; then
+    cc_id="$cc_id $("$cc_id" --version 2>/dev/null | head -n1)"
+fi
+
+# ----- git provenance (best-effort) -------------------------------------------
+# When the workspace is a git checkout, embed commit + dirty flag + origin
+# URL. Falls back to empty when not available. Never fail the build for git.
+git_commit=""
+git_dirty="false"
+git_remote=""
+if _have git && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git_commit=$(git rev-parse HEAD 2>/dev/null || true)
+    if ! git diff-index --quiet HEAD -- 2>/dev/null; then
+        git_dirty="true"
+    fi
+    git_remote=$(git config --get remote.origin.url 2>/dev/null || true)
+fi
+
+state_dir="${THREDR_STATE_DIR:-.thredr}"
+mkdir -p "$state_dir/receipts"
+slsa_file="$state_dir/receipts/$(basename "$artifact").slsa.json"
+tmp="$(_tmp)"
+trap 'rm -f "$tmp"' EXIT INT TERM
+
+jq -n \
+    --arg name        "$(basename "$artifact")" \
+    --arg digest      "$digest" \
+    --arg builderId   "$builder_id" \
+    --arg buildType   "$build_type" \
+    --arg started     "$started" \
+    --arg finished    "$finished" \
+    --arg profile     "$profile" \
+    --arg cc          "$cc_id" \
+    --arg sde         "${SOURCE_DATE_EPOCH:-0}" \
+    --arg gitCommit   "$git_commit" \
+    --arg gitDirty    "$git_dirty" \
+    --arg gitRemote   "$git_remote" \
+    '{
+        _type:          "https://in-toto.io/Statement/v1",
+        subject:        [{ name: $name, digest: { sha256: $digest } }],
+        predicateType:  "https://slsa.dev/provenance/v1",
+        predicate: {
+            buildDefinition: {
+                buildType: $buildType,
+                externalParameters: {
+                    profile: $profile,
+                    sourceDateEpoch: $sde
+                },
+                internalParameters: {
+                    compiler: $cc
+                },
+                resolvedDependencies: (
+                    if $gitCommit != "" then [{
+                        uri:    (if $gitRemote != "" then "git+" + $gitRemote else "git+local" end),
+                        digest: { gitCommit: $gitCommit },
+                        annotations: { dirty: ($gitDirty == "true") }
+                    }] else [] end
+                )
+            },
+            runDetails: {
+                builder: { id: $builderId },
+                metadata: {
+                    startedOn:  $started,
+                    finishedOn: $finished
+                }
+            }
+        }
+    }' > "$tmp"
+
+cp "$tmp" "$slsa_file"
+cat "$tmp"
+rm -f "$tmp"
+trap - EXIT INT TERM

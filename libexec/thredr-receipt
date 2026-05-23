@@ -1,0 +1,51 @@
+#!/bin/sh
+# thredr-receipt — namespace dispatcher for receipt subcommands.
+#
+#   thredr receipt show       <artifact>      pretty-print the receipt
+#   thredr receipt sign       <artifact>      cosign sign-blob the SLSA attestation
+#   thredr receipt verify-sig <artifact>      cosign verify-blob the signature
+#   thredr receipt slsa       <artifact>      print the raw SLSA JSON
+#
+# Backward compat: 'thredr-receipt <artifact>' (no subcommand) prints the
+# human-readable receipt, matching the original interface that thredr-build
+# already calls. We detect "first arg looks like a path" vs "a subcommand".
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+. "$THREDR_LIBEXEC/_common.sh"
+
+# Detect mode: if there are no args, or first arg starts with - (a flag),
+# or first arg is an existing file or a known subcommand, dispatch accordingly.
+sub="${1:-show}"
+
+# If the first arg is a file (not a subcommand), treat this as legacy mode
+# and call thredr-receipt-show with all original args.
+if [ -f "$sub" ] || case "$sub" in --*|-h) true ;; *) false ;; esac; then
+    exec "$THREDR_LIBEXEC/thredr-receipt-show" "$@"
+fi
+
+shift 2>/dev/null || true
+case "$sub" in
+    show)        exec "$THREDR_LIBEXEC/thredr-receipt-show" "$@" ;;
+    sign)        exec "$THREDR_LIBEXEC/thredr-receipt-sign" "$@" ;;
+    verify-sig)  exec "$THREDR_LIBEXEC/thredr-receipt-verify-sig" "$@" ;;
+    slsa)        exec "$THREDR_LIBEXEC/thredr-receipt-slsa" "$@" ;;
+    ""|--help|-h|help)
+        cat <<HELP
+
+  ${_C_BOLD}thredr receipt${_C_RESET} — provenance receipts
+
+  ${_C_BOLD}SUBCOMMANDS${_C_RESET}
+    ${_C_ORANGE}show${_C_RESET}        pretty-print the human-readable receipt
+    ${_C_ORANGE}slsa${_C_RESET}        emit the SLSA v1.0 in-toto attestation as JSON
+    ${_C_ORANGE}sign${_C_RESET}        cosign sign-blob the SLSA attestation
+    ${_C_ORANGE}verify-sig${_C_RESET}  cosign verify-blob the signature
+
+  ${_C_BOLD}SIGNING${_C_RESET}
+    Signing uses sigstore/cosign. Two modes:
+      keyless (default) — uses Fulcio + Rekor + OIDC, no key to manage
+      keyed             — pass --key=cosign.key (and COSIGN_PASSWORD)
+HELP
+        ;;
+    *) _die "receipt: unknown subcommand: $sub" ;;
+esac

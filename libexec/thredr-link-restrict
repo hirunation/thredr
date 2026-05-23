@@ -1,0 +1,184 @@
+#!/bin/sh
+# thredr-link-restrict — trim an artifact's exported surface against a .surface.
+#
+# Reads a surface file (one "<name> <type>" line each), localizes every
+# exported symbol in the artifact that is NOT in the surface, writes a
+# new artifact + receipt + scanned surface. The new surface should match
+# the spec; restrict verifies this and fails if it doesn't.
+#
+# Idempotent: re-running on an already-restricted artifact produces the
+# same bytes (modulo objcopy's own determinism — see notes below).
+#
+# Different from `thredr build --hide-internal`: that hides everything not
+# marked default-visible in source. This is declarative, contract-driven,
+# and applies to already-built artifacts.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+# ----- flag parsing -----------------------------------------------------------
+artifact=""
+surface_spec=""
+output=""
+strict=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --surface=*) surface_spec="${1#--surface=}" ;;
+        --output=*)  output="${1#--output=}" ;;
+        --strict)    strict=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr link restrict --surface=<file> --output=<artifact> [--strict]
+                            <artifact>
+
+  --surface=<file>   the .surface file (one "<name> <type>" per line)
+                     defining the desired public symbols
+  --output=<file>    destination artifact (the restricted output)
+  --strict           fail if any symbol in --surface is NOT defined by the
+                     input artifact (default: extra surface lines warn only)
+
+  Localizes every exported symbol in the input artifact that does not appear
+  in --surface, then re-scans to confirm the result matches the spec.
+EOF
+            exit 0 ;;
+        --*) _die "link restrict: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ]     || _die "link restrict: missing artifact argument"
+[ -f "$artifact" ]     || _die "link restrict: not a file: $artifact"
+[ -n "$surface_spec" ] || _die "link restrict: --surface is required"
+[ -f "$surface_spec" ] || _die "link restrict: surface file not found: $surface_spec"
+[ -n "$output" ]       || _die "link restrict: --output is required"
+_have objcopy          || _die "link restrict: objcopy is required"
+
+# .so files: objcopy --localize-symbol does work on shared libraries but the
+# dynamic symbol table is the relevant surface (nm -D). The current scan
+# already handles that. We allow .so here.
+case "$artifact" in
+    *.so|*.so.*|*.a|*.o) : ;;
+    *) _warn "restrict: unrecognized extension; proceeding anyway" ;;
+esac
+
+# ----- extract symbol names from the surface spec -----------------------------
+# Surface format: "<name> <type>". We only need names. Sort + dedup defensively.
+keep="$(_tmp)"
+trap 'rm -f "$keep"' EXIT INT TERM
+awk '
+    /^[[:space:]]*$/ { next }
+    /^[[:space:]]*#/ { next }
+    { print $1 }
+' "$surface_spec" | LC_ALL=C sort -u > "$keep"
+
+keep_count=$(wc -l <"$keep" | awk '{print $1}')
+[ "$keep_count" -gt 0 ] || _die "link restrict: surface file has no symbols"
+
+# ----- strict-mode pre-flight: every kept symbol must exist in the input -----
+if [ "$strict" = "1" ]; then
+    have_syms="$(_tmp)"
+    trap 'rm -f "$keep" "$have_syms"' EXIT INT TERM
+    "$THREDR_LIBEXEC/thredr-surface-scan" "$artifact" \
+        | awk '{print $1}' \
+        | LC_ALL=C sort -u > "$have_syms"
+    # Symbols in keep but not in have_syms = undefined in the input.
+    missing=$(LC_ALL=C comm -23 "$keep" "$have_syms" || true)
+    if [ -n "$missing" ]; then
+        _bad "link restrict: --strict — symbols in surface but not in artifact:"
+        printf '%s\n' "$missing" | sed 's/^/    /' >&2
+        exit 2
+    fi
+fi
+
+export THREDR_STAGE="restrict"
+
+# ----- apply the restriction --------------------------------------------------
+# objcopy --keep-global-symbols=FILE: localize every default-global symbol
+# NOT listed. Symbols already local stay local. The operation is idempotent.
+mkdir -p "$(dirname "$output")"
+tmp_out="$(_tmp)"
+# Re-extend the trap to clean tmp_out on failure.
+trap 'rm -f "$keep" "$tmp_out"' EXIT INT TERM
+
+# Some artifact types (notably .a) need objcopy run on each member. For
+# now we restrict .o and .so directly; for .a we operate on the archive,
+# which objcopy supports — it iterates members and rebuilds the archive
+# deterministically when the input archive is deterministic. ar -D
+# archives produced by thredr satisfy this.
+objcopy --keep-global-symbols="$keep" "$artifact" "$tmp_out" \
+    || _die "link restrict: objcopy failed"
+
+_atomic_mv "$tmp_out" "$output"
+
+# ----- verify the resulting surface matches the spec --------------------------
+state_dir="${THREDR_STATE_DIR:-.thredr}"
+mkdir -p "$state_dir/receipts"
+basename_art="$(basename "$output")"
+out_surface="$state_dir/receipts/${basename_art}.surface"
+receipt_file="$state_dir/receipts/${basename_art}.receipt.txt"
+
+"$THREDR_LIBEXEC/thredr-surface-scan" "$output" > "$out_surface"
+out_names="$(_tmp)"
+trap 'rm -f "$keep" "$tmp_out" "$out_names"' EXIT INT TERM
+awk '{print $1}' "$out_surface" | LC_ALL=C sort -u > "$out_names"
+
+# Symbols that ended up exported but weren't in the spec = restriction failure.
+extra=$(LC_ALL=C comm -23 "$out_names" "$keep" || true)
+if [ -n "$extra" ]; then
+    _bad "link restrict: post-restriction surface contains unexpected symbols:"
+    printf '%s\n' "$extra" | sed 's/^/    /' >&2
+    exit 3
+fi
+
+# Symbols in spec but not in output (only checked here in non-strict mode;
+# strict mode handled this pre-flight).
+missing=$(LC_ALL=C comm -23 "$keep" "$out_names" || true)
+
+# ----- receipt ---------------------------------------------------------------
+out_sha=$(_sha256 "$output")
+out_size=$(_filesize "$output")
+in_sha=$(_sha256 "$artifact")
+sym_count=$(wc -l <"$out_surface" | awk '{print $1}')
+spec_sha=$(_sha256 "$surface_spec")
+
+tmp_receipt="$(_tmp)"
+trap 'rm -f "$keep" "$tmp_out" "$out_names" "$tmp_receipt"' EXIT INT TERM
+
+_pad() { printf '%-12s' "$1"; }
+
+{
+    printf -- '─── THREDR RECEIPT · link restrict ────────────────────────────\n'
+    printf '  %s%s\n'         "$(_pad artifact)"  "$basename_art"
+    printf '  %s%s bytes\n'   "$(_pad size)"      "$out_size"
+    printf '  %s%s\n'         "$(_pad sha256)"    "$out_sha"
+    printf '  %s%s exported symbol(s)\n' "$(_pad surface)" "$sym_count"
+    printf '  %s%s\n'         "$(_pad built)"     "$(_utc_iso)"
+    printf '  %s%s\n'         "$(_pad source_date)" "${SOURCE_DATE_EPOCH:-0}"
+    printf -- '─── input ─────────────────────────────────────────────────────\n'
+    printf '  %s\n'           "$artifact"
+    printf '      sha256  %s\n' "$in_sha"
+    printf -- '─── restriction spec ──────────────────────────────────────────\n'
+    printf '  %s\n'           "$surface_spec"
+    printf '      sha256  %s\n' "$spec_sha"
+    printf '      %s symbol(s) required\n' "$keep_count"
+    if [ -n "$missing" ]; then
+        miss_count=$(printf '%s\n' "$missing" | wc -l | awk '{print $1}')
+        printf '  %s%s symbol(s) in spec but not exported (non-strict)\n' "$(_pad warning)" "$miss_count"
+    fi
+    printf -- '───────────────────────────────────────────────────────────────\n'
+} > "$tmp_receipt"
+
+_atomic_mv "$tmp_receipt" "$receipt_file"
+trap - EXIT INT TERM
+rm -f "$keep" "$out_names"
+
+cat "$receipt_file"
+printf '\n'
+_log "restricted → $output ($sym_count exported)"

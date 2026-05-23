@@ -1,0 +1,60 @@
+#!/bin/sh
+# thredr-receipt-verify-sig — verify the cosign signature on a SLSA attestation.
+#
+# Keyed mode:    --key=cosign.pub
+# Keyless mode:  --identity=<email> --issuer=<url>  (verifies via Rekor)
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+. "$THREDR_LIBEXEC/_common.sh"
+_have cosign || _die "receipt verify-sig: cosign not found"
+
+artifact=""
+key=""
+identity=""
+issuer=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --key=*)       key="${1#--key=}" ;;
+        --identity=*)  identity="${1#--identity=}" ;;
+        --issuer=*)    issuer="${1#--issuer=}" ;;
+        --help|-h)
+            cat <<'HELP'
+Usage: thredr receipt verify-sig <artifact> [--key=<pub>]
+                                 [--identity=<email> --issuer=<url>]
+
+Verifies the cosign signature on .thredr/receipts/<artifact>.slsa.json.
+HELP
+            exit 0 ;;
+        --*) _die "receipt verify-sig: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "receipt verify-sig: missing artifact argument"
+
+state_dir="${THREDR_STATE_DIR:-.thredr}"
+slsa="$state_dir/receipts/$(basename "$artifact").slsa.json"
+sig="$slsa.sig"
+cert="$slsa.cert"
+[ -f "$slsa" ] || _die "receipt verify-sig: no SLSA at $slsa"
+[ -f "$sig"  ] || _die "receipt verify-sig: no signature at $sig (run 'thredr receipt sign' first)"
+
+if [ -n "$key" ]; then
+    cosign verify-blob --key="$key" --signature="$sig" "$slsa"
+    printf '  %s✓ signature valid%s  %s(key=%s)%s\n' \
+        "$_C_GREEN" "$_C_RESET" "$_C_DIM" "$key" "$_C_RESET"
+else
+    [ -n "$identity" ] || _die "verify-sig: keyless mode requires --identity=<email>"
+    [ -n "$issuer" ]   || _die "verify-sig: keyless mode requires --issuer=<url>"
+    [ -f "$cert" ]     || _die "verify-sig: no certificate at $cert"
+    cosign verify-blob \
+        --signature="$sig" \
+        --certificate="$cert" \
+        --certificate-identity="$identity" \
+        --certificate-oidc-issuer="$issuer" \
+        "$slsa"
+    printf '  %s✓ signature valid%s  %s(keyless: %s)%s\n' \
+        "$_C_GREEN" "$_C_RESET" "$_C_DIM" "$identity" "$_C_RESET"
+fi

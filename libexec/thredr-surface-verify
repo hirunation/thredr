@@ -1,0 +1,54 @@
+#!/bin/sh
+# thredr-surface-verify — compare an artifact's current surface to surface.lock.
+#
+# Exit codes mirror thredr-surface-diff:
+#   0  identical (contract satisfied)
+#   1  additive (new symbols, none removed or changed) — warning, not failure
+#   2  breaking (something removed or changed type) — hard failure
+#
+# Strict mode (--strict) treats additive as failure too.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+artifact=""
+lock="./surface.lock"
+strict=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --lock=*)   lock="${1#--lock=}" ;;
+        --strict)   strict=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr surface verify <artifact> [--lock=<file>] [--strict]
+
+Compares the artifact's current surface to surface.lock (default ./surface.lock).
+Exit: 0 identical, 1 additive, 2 breaking (or 1 with --strict).
+EOF
+            exit 0 ;;
+        --*) _die "surface verify: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "surface verify: missing artifact argument"
+[ -f "$artifact" ] || _die "surface verify: not a file: $artifact"
+[ -f "$lock" ]     || _die "surface verify: lock file not found: $lock"
+
+# Reuse thredr-surface-diff, point old=lock, new=current surface.
+# We need set +e here because surface-diff intentionally exits non-zero on
+# any change (1 = additive, 2 = breaking). With set -e, the script would die
+# before we read rc and could promote 1→2 for --strict mode.
+set +e
+"$THREDR_LIBEXEC/thredr-surface-diff" "$lock" "$artifact"
+rc=$?
+set -e
+
+if [ "$rc" = "1" ] && [ "$strict" = "1" ]; then
+    printf '  %s✗ strict mode: additive changes treated as failure%s\n' "$_C_RED" "$_C_RESET"
+    exit 2
+fi
+exit "$rc"

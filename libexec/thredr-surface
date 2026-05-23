@@ -1,0 +1,49 @@
+#!/bin/sh
+# thredr-surface — namespace dispatcher for surface subcommands.
+#
+#   thredr surface scan   <artifact>          extract the symbol surface
+#   thredr surface show   <artifact>          pretty-print the surface
+#   thredr surface diff   <old> <new>         diff two surfaces
+#   thredr surface lock   <artifact> [-o lock]  write a surface.lock
+#   thredr surface verify <artifact> [lock]   compare current surface to lock
+#
+# Sub-scripts live in libexec/thredr-surface-<sub>.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+sub="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$sub" in
+    scan|show|diff|lock|verify)
+        exec "$THREDR_LIBEXEC/thredr-surface-$sub" "$@" ;;
+    ""|--help|-h|help)
+        cat <<EOF
+
+  ${_C_BOLD}thredr surface${_C_RESET} — symbol surface tools
+
+  ${_C_BOLD}SUBCOMMANDS${_C_RESET}
+    ${_C_ORANGE}scan${_C_RESET}    extract exported symbols from an artifact
+    ${_C_ORANGE}show${_C_RESET}    pretty-print a surface (file or artifact)
+    ${_C_ORANGE}diff${_C_RESET}    diff two surfaces (added / removed / changed)
+    ${_C_ORANGE}lock${_C_RESET}    write a surface.lock file (the ABI contract)
+    ${_C_ORANGE}verify${_C_RESET}  compare current surface against surface.lock
+
+  ${_C_BOLD}SURFACE FILE FORMAT${_C_RESET}
+    One symbol per line, sorted with LC_ALL=C, format:
+        <symbol> <type>
+    where <type> is the nm type letter (T=text, D=data, B=bss, R=rodata, ...).
+
+  ${_C_BOLD}EXIT CODES${_C_RESET}
+    diff and verify return:
+      0  no change
+      1  additive only (new symbols, none removed or changed type)
+      2  breaking (any symbol removed, or type changed)
+
+EOF
+        ;;
+    *) _die "surface: unknown subcommand: $sub" ;;
+esac

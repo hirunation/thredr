@@ -1,0 +1,223 @@
+#!/bin/sh
+# thredr-link-compose — fuse N already-built artifacts into one.
+#
+# Inputs may be .o (relocatable) or .a (static archive). Shared libraries
+# cannot be composed (a .so is a final-linked, dynamically-loaded object;
+# fusing it would require re-linking with libc, which is no longer a
+# "compose" operation). Mixed .o/.a inputs are fine.
+#
+# Output type:
+#   --type=object  (default if all inputs are .o)  → one .super.o via ld -r
+#   --type=static  (default if any input is .a)    → lib<name>.a via ar -D
+#
+# Determinism: inputs sort by basename via LC_ALL=C before linking; ar -D
+# strips timestamps/uid/gid; SOURCE_DATE_EPOCH propagates from caller env.
+#
+# Receipt: chains each input's receipt SHA so the composite has a full
+# provenance graph back to the original sources.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+# shellcheck source=thredr-env
+. "$THREDR_LIBEXEC/thredr-env"
+
+# ----- flag parsing -----------------------------------------------------------
+output=""
+type="auto"
+localize_pattern=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output=*)    output="${1#--output=}" ;;
+        --type=*)      type="${1#--type=}" ;;
+        --localize=*)  localize_pattern="${1#--localize=}" ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr link compose --output=<artifact> [--type=object|static]
+                           [--localize=<glob>]   <input>...
+
+  --output=<file>     destination artifact (.super.o or lib*.a)
+  --type=object|static  output kind (default: auto from inputs)
+  --localize=<glob>   localize symbols matching <glob> in the fused output
+                      (composite-internal; not exported)
+
+  Inputs may be .o or .a. .so is rejected — partial dynamic linking is
+  not a compose. The composite receipt chains every input's receipt SHA.
+EOF
+            exit 0 ;;
+        --*) _die "link compose: unknown flag: $1" ;;
+        *)   break ;;
+    esac
+    shift
+done
+
+[ -n "$output" ] || _die "link compose: --output is required"
+[ $# -gt 0 ]     || _die "link compose: at least one input artifact is required"
+[ -n "$THREDR_LD" ] || _die "link compose: no linker found (run 'thredr doctor')"
+
+# ----- input validation & deterministic ordering ------------------------------
+# Validate every input first (so _die exits cleanly, not inside a pipeline).
+has_archive=0
+for f in "$@"; do
+    [ -f "$f" ] || _die "link compose: not a file: $f"
+    case "$f" in
+        *.so|*.so.*) _die "link compose: shared libraries cannot be composed: $f" ;;
+        *.a)         has_archive=1 ;;
+        *.o)         : ;;
+        *)           _die "link compose: unsupported input extension: $f" ;;
+    esac
+done
+
+# Use a temp directory with stable filenames inside it. The filenames matter
+# for static archives: ar embeds the member's basename into the archive
+# bytes, so a random tempname would break determinism across runs.
+work_dir="$(_tmpdir)"
+inputs_sorted="$work_dir/inputs"
+# Derive a stable basename for the fused object from the output path.
+# For lib<name>.a → <name>.o; for <name>.super.o → <name>.super.o.
+out_base="$(basename "$output")"
+case "$out_base" in
+    lib*.a) fused_name="${out_base#lib}"; fused_name="${fused_name%.a}.o" ;;
+    *.a)    fused_name="${out_base%.a}.o" ;;
+    *)      fused_name="$out_base" ;;
+esac
+fused="$work_dir/$fused_name"
+trap 'rm -rf "$work_dir"' EXIT INT TERM
+
+# Emit one path per line, sort with LC_ALL=C for deterministic link order.
+for f in "$@"; do printf '%s\n' "$f"; done | LC_ALL=C sort > "$inputs_sorted"
+input_count=$(wc -l <"$inputs_sorted" | awk '{print $1}')
+
+if [ "$type" = "auto" ]; then
+    if [ "$has_archive" = "1" ]; then type="static"; else type="object"; fi
+fi
+case "$type" in
+    object|static) : ;;
+    *) _die "link compose: --type must be object or static (got: $type)" ;;
+esac
+
+# ----- stage 1: fuse all inputs to one relocatable .o via ld -r ---------------
+# Archives use --whole-archive so every member's symbols land in the fused
+# object. ld accepts multiple --whole-archive blocks; we put each archive in
+# its own block.
+export THREDR_STAGE="compose"
+
+ld_args=""
+while IFS= read -r input; do
+    case "$input" in
+        *.a)
+            ld_args="$ld_args --whole-archive $input --no-whole-archive" ;;
+        *)
+            ld_args="$ld_args $input" ;;
+    esac
+done < "$inputs_sorted"
+
+# shellcheck disable=SC2086
+"$THREDR_LD" -r -o "$fused" $ld_args \
+    || _die "link compose: ld -r failed"
+
+# ----- stage 2: optional localization -----------------------------------------
+if [ -n "$localize_pattern" ]; then
+    if ! _have objcopy; then
+        _warn "--localize requested but objcopy is missing; skipping"
+    else
+        # Build a keep-globals file: every exported symbol NOT matching the
+        # localize pattern. awk converts the shell glob to an ERE.
+        keep="$(_tmp)"
+        LC_ALL=C nm --defined-only --extern-only "$fused" 2>/dev/null \
+            | awk -v pat="$localize_pattern" '
+                BEGIN {
+                    # Convert shell glob to ERE: * → .*, ? → ., escape .
+                    gsub(/\./, "\\.", pat)
+                    gsub(/\*/, ".*",  pat)
+                    gsub(/\?/, ".",   pat)
+                    pat = "^(" pat ")$"
+                }
+                $3 !~ pat { print $3 }
+              ' \
+            | LC_ALL=C sort -u > "$keep"
+        if [ -s "$keep" ]; then
+            objcopy --keep-global-symbols="$keep" "$fused" "$fused.local"
+            _atomic_mv "$fused.local" "$fused"
+        fi
+        rm -f "$keep"
+    fi
+fi
+
+# ----- stage 3: package as object or static -----------------------------------
+mkdir -p "$(dirname "$output")"
+case "$type" in
+    object)
+        _atomic_mv "$fused" "$output"
+        ;;
+    static)
+        rm -f "$output"
+        # ar embeds the member's basename. We cd into the work dir so only
+        # the basename ($fused_name) is recorded, not the full temp path.
+        # Resolve $output to an absolute path beforehand so the relative cwd
+        # change doesn't affect where the archive lands.
+        out_abs="$(cd "$(dirname "$output")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$output")")"
+        ( cd "$work_dir" && "${THREDR_AR:-ar}" Dcr "$out_abs" "$fused_name" )
+        ;;
+esac
+
+# ----- stage 4: surface + receipt ---------------------------------------------
+state_dir="${THREDR_STATE_DIR:-.thredr}"
+mkdir -p "$state_dir/receipts"
+basename_art="$(basename "$output")"
+surface_file="$state_dir/receipts/${basename_art}.surface"
+receipt_file="$state_dir/receipts/${basename_art}.receipt.txt"
+
+"$THREDR_LIBEXEC/thredr-surface-scan" "$output" > "$surface_file"
+sym_count=$(wc -l <"$surface_file" | awk '{print $1}')
+
+out_sha=$(_sha256 "$output")
+out_size=$(_filesize "$output")
+
+tmp_receipt="$(_tmp)"
+# Extend the existing trap so it cleans tmp_receipt too on early exit.
+trap 'rm -rf "$work_dir" "$tmp_receipt"' EXIT INT TERM
+
+_pad() { printf '%-12s' "$1"; }
+
+{
+    printf -- '─── THREDR RECEIPT · link compose ─────────────────────────────\n'
+    printf '  %s%s\n'         "$(_pad artifact)"  "$basename_art"
+    printf '  %s%s bytes\n'   "$(_pad size)"      "$out_size"
+    printf '  %s%s\n'         "$(_pad sha256)"    "$out_sha"
+    printf '  %s%s\n'         "$(_pad type)"      "$type"
+    printf '  %s%s exported symbol(s)\n' "$(_pad surface)" "$sym_count"
+    printf '  %s%s\n'         "$(_pad built)"     "$(_utc_iso)"
+    printf '  %s%s\n'         "$(_pad source_date)" "${SOURCE_DATE_EPOCH:-0}"
+    printf -- '─── inputs (%d) ────────────────────────────────────────────────\n' "$input_count"
+    n=0
+    while IFS= read -r in_path; do
+        n=$((n + 1))
+        in_sha=$(_sha256 "$in_path")
+        # Look for an existing receipt next to the input or in the state dir.
+        in_receipt_ref=""
+        if [ -f "${in_path}.receipt.txt" ]; then
+            in_receipt_ref="${in_path}.receipt.txt"
+        elif [ -f "$state_dir/receipts/$(basename "$in_path").receipt.txt" ]; then
+            in_receipt_ref="$state_dir/receipts/$(basename "$in_path").receipt.txt"
+        fi
+        printf '  [%d] %s\n'           "$n" "$in_path"
+        printf '      sha256  %s\n'    "$in_sha"
+        [ -n "$in_receipt_ref" ] && printf '      receipt %s\n' "$in_receipt_ref"
+    done < "$inputs_sorted"
+    printf -- '───────────────────────────────────────────────────────────────\n'
+} > "$tmp_receipt"
+
+_atomic_mv "$tmp_receipt" "$receipt_file"
+trap - EXIT INT TERM
+rm -rf "$work_dir"
+
+# Print to stdout so callers can pipe / inspect.
+cat "$receipt_file"
+printf '\n'
+_log "composed → $output ($sym_count exported, $input_count input(s))"

@@ -1,0 +1,153 @@
+#!/bin/sh
+# thredr-build — orchestrate a full build pipeline.
+#
+# Stages, in order:
+#   1. assay      (lightweight: count materials, sanity-check)
+#   2. compile    (every .c -> .o, via thredr-compile, cache-aware)
+#   3. link       (dispatch to thredr-link-<type>)
+#   4. surface    (scan exported symbols, write surface file)
+#   5. verify     (compare against surface.lock if present)
+#   6. receipt    (human + SLSA)  -- wired in a later commit
+#
+# Reading this script top-to-bottom should tell you exactly what a build does.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+# shellcheck source=thredr-env
+. "$THREDR_LIBEXEC/thredr-env"
+
+# ----- flag parsing -----------------------------------------------------------
+type="static"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --type=*)       type="${1#--type=}" ;;
+        --profile=*)    export THREDR_PROFILE="${1#--profile=}" ;;
+        --materials=*)  export THREDR_MATERIALS="${1#--materials=}" ;;
+        --output=*)     export THREDR_OUTPUT="${1#--output=}" ;;
+        --name=*)       export THREDR_NAME="${1#--name=}" ;;
+        --version=*)    export THREDR_BUILD_VERSION="${1#--version=}" ;;
+        --no-cache)     export THREDR_CACHE=off ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr build [--type=object|static|shared] [--profile=<p>]
+                    [--materials=<dir>] [--output=<dir>] [--name=<lib>]
+                    [--version=X.Y.Z] [--no-cache]
+
+  --type      kind of artifact (default: static)
+  --profile   build profile (default | debug | freestanding)
+  --name      library name (drives output filenames)
+EOF
+            exit 0 ;;
+        *) _die "build: unknown flag: $1" ;;
+    esac
+    shift
+done
+
+# Re-resolve profile-dependent vars in case --profile was passed AFTER initial
+# env sourcing. The simplest reliable way is to re-source the profile.
+# shellcheck source=/dev/null
+. "$THREDR_SHARE/profiles/${THREDR_PROFILE}.env"
+
+# Resolve project name. CLI > env > [project] name from thredr.toml > "lib".
+name="${THREDR_NAME:-${THREDR_PROJECT_NAME:-lib}}"
+
+# Resolve version. CLI > env > [project] version from thredr.toml > "0.1.0".
+export THREDR_BUILD_VERSION="${THREDR_BUILD_VERSION:-${THREDR_PROJECT_VERSION:-0.1.0}}"
+
+[ -d "$THREDR_MATERIALS" ] || _die "materials directory not found: $THREDR_MATERIALS"
+mkdir -p "$THREDR_OUTPUT" "${THREDR_STATE_DIR}/objects" "${THREDR_STATE_DIR}/receipts"
+
+build_t0=$(date +%s 2>/dev/null || echo 0)
+THREDR_BUILD_STARTED="$(_utc_iso)"
+export THREDR_BUILD_STARTED
+
+# ----- 1. assay ---------------------------------------------------------------
+export THREDR_STAGE="assay"
+src_list="$(_tmp)"
+trap 'rm -f "$src_list"' EXIT INT TERM
+find "$THREDR_MATERIALS" -name '*.c' -type f | LC_ALL=C sort > "$src_list"
+src_count=$(wc -l <"$src_list" | awk '{print $1}')
+[ "$src_count" -gt 0 ] || _die "no .c files found in $THREDR_MATERIALS"
+_log "$src_count source file(s), profile=$THREDR_PROFILE_LABEL, type=$type"
+
+# ----- 2. compile -------------------------------------------------------------
+export THREDR_STAGE="compile"
+# Per-build obj_dir keyed by materials path + project name. Two builds in the
+# same workdir (e.g., libalpha + libbeta from src_alpha/ and src_beta/) must
+# not poison each other: the link stage globs *.o in obj_dir and would
+# otherwise pick up the prior build's objects.
+build_id=$(printf '%s\0%s\0%s\n' "$THREDR_MATERIALS" "$name" "$type" | _hash_stream | cut -c1-16)
+obj_dir="${THREDR_STATE_DIR}/objects/${build_id}"
+rm -rf "$obj_dir"
+mkdir -p "$obj_dir"
+# Loop is redirect-from-file (not pipe) so set -e propagates correctly.
+while IFS= read -r src; do
+    "$THREDR_LIBEXEC/thredr-compile" --output-dir="$obj_dir" "$src"
+done < "$src_list"
+
+# ----- 3. link ----------------------------------------------------------------
+export THREDR_STAGE="link"
+# Collect objects in deterministic order. The shell glob isn't guaranteed
+# sorted everywhere, so we run them through sort.
+obj_files=$(find "$obj_dir" -maxdepth 1 -name '*.o' -type f | LC_ALL=C sort)
+[ -n "$obj_files" ] || _die "compile produced no objects"
+
+case "$type" in
+    object)
+        artifact="$THREDR_OUTPUT/${name}.super.o"
+        # shellcheck disable=SC2086
+        "$THREDR_LIBEXEC/thredr-link-object" --output="$artifact" $obj_files >/dev/null
+        ;;
+    static)
+        artifact="$THREDR_OUTPUT/lib${name}.a"
+        # shellcheck disable=SC2086
+        "$THREDR_LIBEXEC/thredr-link-static" --output="$artifact" $obj_files >/dev/null
+        ;;
+    shared)
+        # shellcheck disable=SC2086
+        artifact=$("$THREDR_LIBEXEC/thredr-link-shared" \
+            --output-dir="$THREDR_OUTPUT" --name="$name" $obj_files)
+        ;;
+    *)
+        _die "unknown --type: $type (expected object | static | shared)"
+        ;;
+esac
+_log "linked → $artifact"
+
+# ----- 4. surface -------------------------------------------------------------
+export THREDR_STAGE="surface"
+surface_file="${THREDR_STATE_DIR}/receipts/$(basename "$artifact").surface"
+"$THREDR_LIBEXEC/thredr-surface-scan" "$artifact" > "$surface_file"
+sym_count=$(wc -l <"$surface_file" | awk '{print $1}')
+_log "$sym_count exported symbol(s) -> $surface_file"
+
+# ----- 5. verify against surface.lock if present ------------------------------
+# Lock file location: --surface-lock flag, then THREDR_SURFACE_LOCK env,
+# then [surface] lock from thredr.toml, then ./surface.lock.
+lock_file="${THREDR_SURFACE_LOCK:-./surface.lock}"
+if [ -f "$lock_file" ]; then
+    export THREDR_STAGE="verify"
+    set +e
+    "$THREDR_LIBEXEC/thredr-surface-verify" --lock="$lock_file" "$artifact" >/dev/null 2>&1
+    verify_rc=$?
+    set -e
+    case "$verify_rc" in
+        0) _log "surface matches lock ($lock_file)" ;;
+        1) _warn "surface has additive changes vs $lock_file" ;;
+        2) _die "surface BREAKING vs $lock_file (run: thredr surface diff $lock_file $artifact)" ;;
+    esac
+fi
+
+# ----- 6. receipts ------------------------------------------------------------
+export THREDR_STAGE="receipt"
+elapsed=$(( $(date +%s 2>/dev/null || echo 0) - build_t0 ))
+"$THREDR_LIBEXEC/thredr-receipt" --profile="$THREDR_PROFILE_LABEL" --elapsed="$elapsed" "$artifact"
+"$THREDR_LIBEXEC/thredr-receipt-slsa" "$artifact" >/dev/null
+
+printf '\n'

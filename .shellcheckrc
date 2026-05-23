@@ -1,0 +1,19 @@
+# .shellcheckrc — house rules for the thredr shell tree.
+# Conservative: only disable what would force us to abandon legitimate POSIX
+# patterns. Anything that catches real bugs stays enabled.
+
+# We target POSIX sh, not bash.
+shell=sh
+
+# SC1091: "Not following: ../path was not specified as input". Our scripts
+# source _common.sh and thredr-env via runtime paths; shellcheck can't follow
+# them without `-x`. We pass -x in the Makefile so this is double-suppressed,
+# but listing it here keeps editor integrations quiet too.
+disable=SC1091
+
+# SC2155: "Declare and assign separately". The `local x=$(...)` warning is
+# bash-specific advice; in POSIX sh we don't use `local` so it doesn't apply.
+# We keep this on by default but call it out here for awareness.
+
+# Anything else (SC2086 word-splitting, SC2046 quoting, SC2034 unused vars):
+# leave enabled. They catch real bugs.

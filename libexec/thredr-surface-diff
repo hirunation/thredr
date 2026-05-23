@@ -1,0 +1,104 @@
+#!/bin/sh
+# thredr-surface-diff — diff two surfaces, reporting added / removed / changed.
+#
+# Inputs can be surface files or artifacts (auto-scanned).
+#
+# Exit codes encode change severity (conforms to 'git diff --exit-code'-style):
+#   0  identical
+#   1  additive only (symbols added, none removed and none changed type)
+#   2  breaking (any symbol removed, or type changed)
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+a="${1:-}"; b="${2:-}"
+case "$a" in ""|--help|-h)
+    cat <<'EOF'
+Usage: thredr surface diff <old> <new>
+
+Each argument may be a surface file or an artifact (.o, .a, .so).
+EOF
+    exit 0 ;;
+esac
+[ -n "$b" ] || _die "surface diff: need two arguments (old, new)"
+[ -f "$a" ] || _die "surface diff: not a file: $a"
+[ -f "$b" ] || _die "surface diff: not a file: $b"
+
+# Normalize each input to a surface file in a tmp dir.
+tmp="$(_tmpdir)"
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+_normalize() {
+    case "$1" in
+        *.o|*.a|*.so|*.so.*) "$THREDR_LIBEXEC/thredr-surface-scan" "$1" ;;
+        *)                    cat "$1" ;;
+    esac \
+        | grep -v '^[[:space:]]*#' \
+        | grep -v '^[[:space:]]*$' \
+        | LC_ALL=C sort -u
+}
+
+_normalize "$a" > "$tmp/a"
+_normalize "$b" > "$tmp/b"
+
+# Names only, for set operations.
+awk '{print $1}' "$tmp/a" | LC_ALL=C sort -u > "$tmp/a.names"
+awk '{print $1}' "$tmp/b" | LC_ALL=C sort -u > "$tmp/b.names"
+
+added=$(LC_ALL=C comm -13 "$tmp/a.names" "$tmp/b.names")
+removed=$(LC_ALL=C comm -23 "$tmp/a.names" "$tmp/b.names")
+common=$(LC_ALL=C comm -12 "$tmp/a.names" "$tmp/b.names")
+
+# Type changes: symbols present in both but with different type letter.
+changed=""
+if [ -n "$common" ]; then
+    printf '%s\n' "$common" | while IFS= read -r sym; do
+        [ -n "$sym" ] || continue
+        ta=$(awk -v s="$sym" '$1 == s {print $2; exit}' "$tmp/a")
+        tb=$(awk -v s="$sym" '$1 == s {print $2; exit}' "$tmp/b")
+        if [ "$ta" != "$tb" ]; then
+            printf '%s %s %s\n' "$sym" "$ta" "$tb"
+        fi
+    done > "$tmp/changed"
+    changed=$(cat "$tmp/changed")
+fi
+
+n_added=0;   [ -n "$added" ]   && n_added=$(  printf '%s\n' "$added"   | grep -c '^')
+n_removed=0; [ -n "$removed" ] && n_removed=$(printf '%s\n' "$removed" | grep -c '^')
+n_changed=0; [ -n "$changed" ] && n_changed=$(printf '%s\n' "$changed" | grep -c '^')
+
+printf '\n'
+printf '  %sSURFACE DIFF%s  %s%s%s  %s→%s  %s%s%s\n' \
+    "$_C_BOLD" "$_C_RESET" \
+    "$_C_DIM" "$a" "$_C_RESET" "$_C_DIM" "$_C_RESET" \
+    "$_C_DIM" "$b" "$_C_RESET"
+printf '\n'
+
+if [ "$n_added" = "0" ] && [ "$n_removed" = "0" ] && [ "$n_changed" = "0" ]; then
+    printf '  %s✓ identical%s\n\n' "$_C_GREEN" "$_C_RESET"
+    exit 0
+fi
+
+if [ "$n_added" != "0" ]; then
+    printf '  %s+ added (%d)%s\n' "$_C_GREEN" "$n_added" "$_C_RESET"
+    printf '%s\n' "$added" | sed 's/^/      + /'
+    printf '\n'
+fi
+if [ "$n_removed" != "0" ]; then
+    printf '  %s- removed (%d)%s\n' "$_C_RED" "$n_removed" "$_C_RESET"
+    printf '%s\n' "$removed" | sed 's/^/      - /'
+    printf '\n'
+fi
+if [ "$n_changed" != "0" ]; then
+    printf '  %s~ changed (%d)%s\n' "$_C_YELLOW" "$n_changed" "$_C_RESET"
+    printf '%s\n' "$changed" | awk '{printf "      ~ %s: %s -> %s\n", $1, $2, $3}'
+    printf '\n'
+fi
+
+# Exit code: 2 if breaking (removed or changed), 1 if additive, 0 if clean.
+if [ "$n_removed" != "0" ] || [ "$n_changed" != "0" ]; then
+    exit 2
+fi
+exit 1

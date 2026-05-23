@@ -1,0 +1,89 @@
+#!/bin/sh
+# thredr-receipt-show — emit the human-readable build receipt.
+#
+# Reads provenance fields from env vars (set by thredr-build) and from the
+# artifact itself (size, sha, surface count). Output is a single tidy block
+# that prints to stdout AND writes to .thredr/receipts/<artifact>.receipt.txt.
+#
+# The receipt is the polaroid of the build. Make it look right.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+. "$THREDR_LIBEXEC/_common.sh"
+
+artifact=""
+profile="${THREDR_PROFILE_LABEL:-${THREDR_PROFILE:-default}}"
+elapsed=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --profile=*) profile="${1#--profile=}" ;;
+        --elapsed=*) elapsed="${1#--elapsed=}" ;;
+        --help|-h)
+            cat <<'HELP'
+Usage: thredr receipt show [--profile=<p>] [--elapsed=<seconds>] <artifact>
+
+Prints the receipt to stdout. Also writes .thredr/receipts/<name>.receipt.txt.
+HELP
+            exit 0 ;;
+        --*) _die "receipt show: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "receipt show: missing artifact argument"
+[ -f "$artifact" ] || _die "receipt show: not a file: $artifact"
+
+size=$(_filesize "$artifact")
+sha=$(_sha256 "$artifact")
+surface_count=$("$THREDR_LIBEXEC/thredr-surface-scan" "$artifact" 2>/dev/null | wc -l | awk '{print $1}')
+
+cc_ver="(unknown)"
+if [ -n "${THREDR_CC:-}" ] && _have "$THREDR_CC"; then
+    cc_ver=$("$THREDR_CC" --version 2>/dev/null | head -n1)
+fi
+
+# Best-effort git provenance for the human receipt too.
+git_short=""
+if _have git && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git_short=$(git rev-parse --short HEAD 2>/dev/null || true)
+    if ! git diff-index --quiet HEAD -- 2>/dev/null; then
+        git_short="${git_short}+dirty"
+    fi
+fi
+
+# Detect whether a signature is present.
+sig_status="(unsigned)"
+sig_file=".thredr/receipts/$(basename "$artifact").slsa.json.sig"
+if [ -f "$sig_file" ]; then sig_status="signed (cosign)"; fi
+
+_pad() { printf '%-12s' "$1"; }
+
+state_dir="${THREDR_STATE_DIR:-.thredr}"
+mkdir -p "$state_dir/receipts"
+receipt_file="$state_dir/receipts/$(basename "$artifact").receipt.txt"
+tmp="$(_tmp)"
+trap 'rm -f "$tmp"' EXIT INT TERM
+
+{
+    printf -- '─── THREDR RECEIPT ────────────────────────────────────────────\n'
+    printf '  %s%s\n' "$(_pad artifact)" "$(basename "$artifact")"
+    printf '  %s%s bytes\n' "$(_pad size)" "$size"
+    printf '  %s%s\n' "$(_pad sha256)" "$sha"
+    printf '  %s%s\n' "$(_pad profile)" "$profile"
+    printf '  %s%s exported symbol(s)\n' "$(_pad surface)" "$surface_count"
+    printf '  %s%s\n' "$(_pad toolchain)" "$cc_ver"
+    [ -n "$git_short" ] && printf '  %s%s\n' "$(_pad git)" "$git_short"
+    [ -n "$elapsed" ]   && printf '  %s%ss\n' "$(_pad elapsed)" "$elapsed"
+    printf '  %s%s\n' "$(_pad built)" "$(_utc_iso)"
+    printf '  %s%s\n' "$(_pad source_date)" "${SOURCE_DATE_EPOCH:-0}"
+    printf '  %s%s\n' "$(_pad signature)" "$sig_status"
+    printf -- '───────────────────────────────────────────────────────────────\n'
+} > "$tmp"
+
+_atomic_mv "$tmp" "$receipt_file"
+trap - EXIT INT TERM
+
+# Print to stdout with subtle styling.
+sed "s/^─/${_C_DIM}─/; s/$/${_C_RESET}/" "$receipt_file" \
+    | sed "s/THREDR RECEIPT/${_C_BOLD}${_C_ORANGE}THREDR RECEIPT${_C_RESET}${_C_DIM}/"

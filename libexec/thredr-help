@@ -1,0 +1,64 @@
+#!/bin/sh
+# thredr-help — top-level and per-command help.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+topic="${1:-}"
+
+if [ -n "$topic" ]; then
+    target="$THREDR_LIBEXEC/thredr-$topic"
+    if [ -x "$target" ]; then
+        exec "$target" --help
+    else
+        _die "no help topic: $topic"
+    fi
+fi
+
+cat <<EOF
+
+  ${_C_BOLD}thredr${_C_RESET} — super object & library foundry
+  ${_C_DIM}deterministic C artifact compilation with surface auditing${_C_RESET}
+
+  ${_C_BOLD}USAGE${_C_RESET}
+    thredr <command> [flags...]
+
+  ${_C_BOLD}COMMANDS${_C_RESET}
+    ${_C_ORANGE}doctor${_C_RESET}      verify toolchain; --explain, --fix, --json supported
+    ${_C_ORANGE}init${_C_RESET}        scaffold a new project (thredr.toml + sample materials)
+    ${_C_ORANGE}demo${_C_RESET}        run a scaffold → build → verify → release in a tmpdir
+    ${_C_ORANGE}build${_C_RESET}       compile materials into an artifact (object | static | shared)
+    ${_C_ORANGE}surface${_C_RESET}     scan, show, diff, lock, or verify the exported symbol surface
+    ${_C_ORANGE}link${_C_RESET}        compose, wrap, restrict, split (post-build artifact operations)
+    ${_C_ORANGE}diff${_C_RESET}        compare two artifacts (size, sections, surface, members)
+    ${_C_ORANGE}inspect${_C_RESET}     read surface + metadata; --json supported
+    ${_C_ORANGE}verify${_C_RESET}      re-run a build and prove byte-identical output
+    ${_C_ORANGE}release${_C_RESET}     bundle artifact + receipt + surface for distribution
+    ${_C_ORANGE}cache${_C_RESET}       inspect or prune the global compile cache
+    ${_C_ORANGE}completion${_C_RESET}  emit shell completion (bash | zsh | fish)
+    ${_C_ORANGE}clean${_C_RESET}       remove .thredr/ state and build outputs
+    ${_C_ORANGE}help${_C_RESET}        show this help, or 'thredr help <command>' for details
+
+  ${_C_BOLD}PROFILES${_C_RESET}
+    default       portable, hardened, PIC, hidden visibility
+    debug         unoptimized, full symbols, frame pointers preserved
+    freestanding  no libc, no runtime, pure computation
+
+  ${_C_BOLD}CONFIGURATION${_C_RESET}
+    Layered, highest precedence first:
+      1. Command-line flags          --profile=debug
+      2. Environment variables       THREDR_PROFILE=debug
+      3. ./thredr.toml               [build] profile = "debug"
+      4. Profile defaults            share/profiles/<name>.env
+
+  ${_C_BOLD}EXAMPLES${_C_RESET}
+    thredr doctor --explain
+    thredr build --type=static --materials=./src
+    thredr surface diff old.surface new.surface
+    thredr verify ./build/libfoo.a
+
+  ${_C_DIM}thredr ${THREDR_VERSION:-dev} · cat any script in libexec/ to see what it does${_C_RESET}
+
+EOF

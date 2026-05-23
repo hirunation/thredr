@@ -1,0 +1,60 @@
+#!/bin/sh
+# thredr-receipt-sign — sign the SLSA attestation with cosign.
+#
+# Two modes:
+#   keyless (default)  cosign sign-blob --yes  (uses Fulcio + Rekor + OIDC)
+#   keyed              cosign sign-blob --key=<path>  (set COSIGN_PASSWORD)
+#
+# Output: <artifact>.slsa.json.sig  (and .cert in keyless mode)
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+. "$THREDR_LIBEXEC/_common.sh"
+_have cosign || _die "receipt sign: cosign not found (install: brew install cosign)"
+
+artifact=""
+key=""
+yes_flag="--yes"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --key=*)     key="${1#--key=}" ;;
+        --no-yes)    yes_flag="" ;;
+        --help|-h)
+            cat <<'HELP'
+Usage: thredr receipt sign [--key=<path>] <artifact>
+
+Signs .thredr/receipts/<artifact>.slsa.json with cosign.
+Default is keyless (Fulcio + Rekor). Pass --key=cosign.key for keyed mode.
+HELP
+            exit 0 ;;
+        --*) _die "receipt sign: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "receipt sign: missing artifact argument"
+[ -f "$artifact" ] || _die "receipt sign: not a file: $artifact"
+
+state_dir="${THREDR_STATE_DIR:-.thredr}"
+slsa="$state_dir/receipts/$(basename "$artifact").slsa.json"
+[ -f "$slsa" ] || _die "receipt sign: no SLSA attestation at $slsa (build first)"
+
+sig="$slsa.sig"
+cert="$slsa.cert"
+
+if [ -n "$key" ]; then
+    [ -f "$key" ] || _die "receipt sign: key not found: $key"
+    cosign sign-blob --key="$key" --output-signature="$sig" "$slsa"
+    printf '  %s✓ signed%s  %s%s%s  %s(keyed)%s\n' \
+        "$_C_GREEN" "$_C_RESET" "$_C_BOLD" "$sig" "$_C_RESET" \
+        "$_C_DIM" "$_C_RESET"
+else
+    cosign sign-blob $yes_flag \
+        --output-signature="$sig" \
+        --output-certificate="$cert" \
+        "$slsa"
+    printf '  %s✓ signed%s  %s%s%s  %s(keyless: cert at %s)%s\n' \
+        "$_C_GREEN" "$_C_RESET" "$_C_BOLD" "$sig" "$_C_RESET" \
+        "$_C_DIM" "$cert" "$_C_RESET"
+fi

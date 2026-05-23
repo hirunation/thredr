@@ -1,0 +1,135 @@
+# thredr-env — config resolver, sourced by every script that needs config.
+# Order of precedence (highest first):
+#   1. Flags on the command line       (parsed by the caller, after sourcing)
+#   2. Environment variables           (THREDR_* set in the caller's env)
+#   3. ./thredr.toml or $THREDR_CONFIG (resolved here)
+#   4. Profile defaults                (share/profiles/<profile>.env)
+#
+# This file ONLY does layers 3 and 4. The caller does layer 1 inline.
+# Every value is exported as THREDR_<KEY> so downstream scripts can read it.
+#
+# Cat this file: the entire resolution model is here.
+
+# Guard against double-sourcing.
+[ "${_THREDR_ENV_LOADED:-0}" = "1" ] && return 0
+_THREDR_ENV_LOADED=1
+
+# Require _common.sh (caller should have sourced it already; do it defensively).
+[ -z "${_C_RESET+x}" ] && . "$THREDR_LIBEXEC/_common.sh"
+
+# ----- defaults ---------------------------------------------------------------
+# Set only if not already in the environment.
+: "${THREDR_PROFILE:=default}"
+: "${THREDR_MATERIALS:=./materials}"
+: "${THREDR_OUTPUT:=./build}"
+: "${THREDR_CC:=auto}"
+: "${THREDR_AR:=auto}"
+: "${THREDR_LD:=auto}"
+# THREDR_NAME is intentionally NOT defaulted here. We want this resolution
+# order to work: env var > thredr.toml [project].name > fallback in build script.
+: "${THREDR_CACHE:=on}"
+: "${THREDR_CACHE_DIR:=${XDG_CACHE_HOME:-$HOME/.cache}/thredr}"
+: "${THREDR_STATE_DIR:=.thredr}"
+
+# ----- thredr.toml (layer 3) --------------------------------------------------
+# We support a tiny subset of TOML: top-level [section] headers and key="value"
+# or key=value lines. No arrays, no inline tables, no nested tables. This is
+# parsable in ~20 lines of awk and totally catable.
+#
+# Mapping: [section] key=value  -->  THREDR_<SECTION>_<KEY>=value
+#                                     except [build] which drops the prefix.
+#
+# If a corresponding THREDR_* var is already set in the env, we don't override
+# it. Env wins over file.
+
+_config_file="${THREDR_CONFIG:-./thredr.toml}"
+
+if [ -f "$_config_file" ]; then
+    # Parse to a temp file as 'export VAR=value' lines, then source it.
+    _cfg_sh=$(_tmp)
+    # shellcheck disable=SC2064
+    trap "rm -f '$_cfg_sh'" EXIT INT TERM
+
+    awk '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/ { next }
+        /^\[.*\]$/ {
+            sect = $0
+            sub(/^\[/, "", sect); sub(/\]$/, "", sect)
+            # [build] is the unprefixed default section.
+            if (sect == "build") sect = ""
+            next
+        }
+        /=/ {
+            key = $0; val = $0
+            sub(/=.*$/, "", key); sub(/^[^=]*=/, "", val)
+            gsub(/[[:space:]]/, "", key)
+            sub(/^[[:space:]]*/, "", val); sub(/[[:space:]]*$/, "", val)
+            # Strip surrounding quotes if present.
+            if (val ~ /^".*"$/) { sub(/^"/, "", val); sub(/"$/, "", val) }
+            if (sect == "") {
+                var = "THREDR_" toupper(key)
+            } else {
+                var = "THREDR_" toupper(sect) "_" toupper(key)
+            }
+            # Only emit if the var is not already set in env.
+            printf "if [ -z \"${%s+x}\" ]; then export %s=%c%s%c; fi\n", \
+                var, var, 39, val, 39
+        }
+    ' "$_config_file" > "$_cfg_sh"
+
+    # shellcheck source=/dev/null
+    . "$_cfg_sh"
+    rm -f "$_cfg_sh"
+    trap - EXIT INT TERM
+fi
+
+# ----- profile (layer 4) ------------------------------------------------------
+# Source the determinism recipe first (always), then the profile env.
+# Profile sets THREDR_CFLAGS, THREDR_LDFLAGS, etc. as defaults.
+
+_det_env="$THREDR_SHARE/profiles/_determinism.env"
+_prof_env="$THREDR_SHARE/profiles/${THREDR_PROFILE}.env"
+
+[ -f "$_det_env" ] || _die "determinism env not found: $_det_env"
+[ -f "$_prof_env" ] || _die "unknown profile: $THREDR_PROFILE (looked at $_prof_env)"
+
+# shellcheck source=/dev/null
+. "$_det_env"
+# shellcheck source=/dev/null
+. "$_prof_env"
+
+# ----- toolchain auto-detect --------------------------------------------------
+# THREDR_CC=auto picks the first compiler found. Same for AR and LD.
+
+if [ "$THREDR_CC" = "auto" ]; then
+    if   _have clang; then THREDR_CC=clang
+    elif _have gcc;   then THREDR_CC=gcc
+    elif _have cc;    then THREDR_CC=cc
+    else THREDR_CC=""
+    fi
+fi
+export THREDR_CC
+
+if [ "$THREDR_AR" = "auto" ]; then
+    if   _have ar;       then THREDR_AR="ar"
+    elif _have llvm-ar;  then THREDR_AR="llvm-ar"
+    else THREDR_AR=""
+    fi
+fi
+export THREDR_AR
+
+if [ "$THREDR_LD" = "auto" ]; then
+    # We almost always link through the compiler driver; LD is for 'ld -r'.
+    if   _have ld;       then THREDR_LD=ld
+    elif _have ld.lld;   then THREDR_LD=ld.lld
+    else THREDR_LD=""
+    fi
+fi
+export THREDR_LD
+
+# Optional LLVM tools — feature-detected, used when present.
+if [ -z "${THREDR_LLVM_LINK:-}" ]; then
+    _have llvm-link && THREDR_LLVM_LINK=llvm-link || THREDR_LLVM_LINK=""
+fi
+export THREDR_LLVM_LINK

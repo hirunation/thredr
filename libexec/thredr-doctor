@@ -1,0 +1,282 @@
+#!/bin/sh
+# thredr-doctor — verify the environment, prescribe fixes.
+#
+# Modeled on 'brew doctor' and 'flutter doctor': sections, status glyphs,
+# copy-pasteable install hints, single final summary. Returns nonzero if
+# any hard dependency is missing.
+#
+# Cat this file to see the full check list — there are no hidden checks.
+
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+# shellcheck source=thredr-env
+. "$THREDR_LIBEXEC/thredr-env"
+
+# ----- flag parsing -----------------------------------------------------------
+fix=0
+explain=0
+json=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --fix)      fix=1 ;;
+        --explain)  explain=1 ;;
+        --json)     json=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr doctor [--explain] [--fix] [--json]
+
+  --explain   Print why each tool is required, not just whether it's present.
+  --fix       Suggest the exact install commands for your OS.
+  --json      Emit a structured JSON report instead of the human view.
+EOF
+            exit 0
+            ;;
+        *) _die "doctor: unknown flag: $1" ;;
+    esac
+    shift
+done
+
+# In JSON mode the human output is suppressed; we route stdout to /dev/null
+# and restore it at the end for the final JSON emit.
+if [ "$json" = "1" ]; then
+    exec 3>&1 >/dev/null
+    json_entries="$(_tmp)"
+    trap 'rm -f "$json_entries"' EXIT INT TERM
+fi
+
+# Helper: record a check result for JSON mode (no-op otherwise).
+_json_record() {
+    [ "$json" = "1" ] || return 0
+    # args: name status [version]
+    _je_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+    n=$(_je_esc "$1"); s=$(_je_esc "$2"); v=$(_je_esc "${3:-}")
+    printf '{"name":"%s","status":"%s","version":"%s"}\n' "$n" "$s" "$v" >> "$json_entries"
+}
+
+# ----- check accounting -------------------------------------------------------
+checks_total=0
+checks_failed=0
+checks_warned=0
+
+# Track missing tools for the --fix summary at the end.
+missing_required=""
+missing_optional=""
+
+# _check NAME REQUIRED EXPLAIN [VERSION_CMD] [INSTALL_HINT]
+#   NAME         the binary to look for
+#   REQUIRED     "required" or "optional"
+#   EXPLAIN      one-line description shown in --explain mode
+#   VERSION_CMD  command to print version (optional)
+#   INSTALL_HINT install hint for --fix mode (optional)
+_check() {
+    name="$1"; req="$2"; why="$3"
+    vcmd="${4:-}"; hint="${5:-}"
+    checks_total=$((checks_total + 1))
+    if _have "$name"; then
+        ver=""
+        if [ -n "$vcmd" ]; then
+            ver=$(eval "$vcmd" 2>/dev/null | head -n1 || printf '?')
+            _ok "$name  $_C_DIM($ver)$_C_RESET"
+        else
+            _ok "$name"
+        fi
+        _json_record "$name" "present" "$ver"
+    else
+        if [ "$req" = "required" ]; then
+            _bad "$name  $_C_RED(missing)$_C_RESET"
+            checks_failed=$((checks_failed + 1))
+            missing_required="$missing_required $name"
+            _json_record "$name" "missing" ""
+        else
+            _skip "$name  (optional, not installed)"
+            checks_warned=$((checks_warned + 1))
+            missing_optional="$missing_optional $name"
+            _json_record "$name" "skipped" ""
+        fi
+    fi
+    if [ "$explain" = "1" ]; then
+        printf '       %s%s%s\n' "$_C_DIM" "$why" "$_C_RESET"
+    fi
+    if [ "$fix" = "1" ] && ! _have "$name" && [ -n "$hint" ]; then
+        printf '       %sfix:%s %s\n' "$_C_YELLOW" "$_C_RESET" "$hint"
+    fi
+    return 0
+}
+
+# ----- header -----------------------------------------------------------------
+printf '\n'
+printf '%sTHREDR DOCTOR%s  %s%s%s\n' "$_C_BOLD" "$_C_RESET" "$_C_DIM" "${THREDR_VERSION:-dev}" "$_C_RESET"
+printf '%s%s/%s · cpus=%s%s\n\n' "$_C_DIM" "$(_os)" "$(uname -m 2>/dev/null || echo unknown)" "$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo ?)" "$_C_RESET"
+
+# Install-hint OS detection (rough but useful).
+os="$(_os)"
+case "$os" in
+    linux)
+        # Distinguish apt/dnf/pacman/apk.
+        if   _have apt-get; then _pkg='sudo apt-get install -y'
+        elif _have dnf;     then _pkg='sudo dnf install -y'
+        elif _have pacman;  then _pkg='sudo pacman -S --noconfirm'
+        elif _have apk;     then _pkg='sudo apk add'
+        else _pkg=''
+        fi ;;
+    darwin)  _pkg='brew install' ;;
+    freebsd) _pkg='sudo pkg install -y' ;;
+    *)       _pkg='' ;;
+esac
+
+# ----- toolchain section ------------------------------------------------------
+printf '%sToolchain%s\n' "$_C_BOLD" "$_C_RESET"
+export THREDR_STAGE="doctor"
+# THREDR_AR / THREDR_LD are set by thredr-env (which doctor doesn't source);
+# they're populated via the env-loader. shellcheck can't see that.
+# shellcheck disable=SC2153
+_check cc      required "C compiler driver — used by every stage."             "$THREDR_CC --version" "$_pkg gcc"
+# shellcheck disable=SC2153
+_check ar      required "Archiver — required to produce .a static libraries." "$THREDR_AR --version" "$_pkg binutils"
+# shellcheck disable=SC2153
+_check ld      required "Linker — required for partial linking (ld -r)."      "$THREDR_LD --version" "$_pkg binutils"
+_check nm      required "Symbol enumerator — required for surface scanning."  "nm --version"          "$_pkg binutils"
+_check readelf optional "ELF inspector — used by 'thredr inspect'."           "readelf --version"     "$_pkg binutils"
+_check strip   optional "Symbol stripper — used by some bundle recipes."      "strip --version"       "$_pkg binutils"
+_check objcopy optional "Object surgeon — used for symbol prefixing."         "objcopy --version"     "$_pkg binutils"
+
+# Detect which CC we actually picked.
+if [ -n "${THREDR_CC:-}" ] && _have "$THREDR_CC"; then
+    printf '       %susing:%s %s\n' "$_C_DIM" "$_C_RESET" "$(command -v "$THREDR_CC")"
+fi
+printf '\n'
+
+# ----- data-plane section -----------------------------------------------------
+printf '%sData plane%s\n' "$_C_BOLD" "$_C_RESET"
+_check jq          required "JSON shaper — required for SLSA + SBOM emission."         "jq --version"      "$_pkg jq"
+_check sha256sum   optional "Hashing — used everywhere. (shasum is the fallback.)"     "sha256sum --version" "$_pkg coreutils"
+_check shasum      optional "Hashing — fallback on macOS where sha256sum is absent."   ""                  ""
+_check awk         required "Text shaper — used for surface diff and config parsing."  ""                  "$_pkg gawk"
+_check sed         required "Stream editor."                                            ""                  "$_pkg sed"
+_check comm        required "Sorted-line diff — used for surface diff."                ""                  "$_pkg coreutils"
+_check sort        required "Stable sort — every deterministic output depends on it."  ""                  "$_pkg coreutils"
+_check find        required "File enumerator."                                          ""                  "$_pkg findutils"
+_check cmp         required "Byte-level compare — used by 'thredr verify'."            ""                  "$_pkg diffutils"
+
+# Belt-and-suspenders: at least one of sha256sum/shasum must exist.
+if ! _have sha256sum && ! _have shasum; then
+    _bad "no sha256 tool found"
+    checks_failed=$((checks_failed + 1))
+    missing_required="$missing_required sha256sum"
+fi
+printf '\n'
+
+# ----- optional accelerators --------------------------------------------------
+printf '%sOptional accelerators%s\n' "$_C_BOLD" "$_C_RESET"
+_check llvm-link  optional "Bitcode linker — enables LTO super-object mode."           "llvm-link --version"   "$_pkg llvm"
+_check llvm-ar    optional "Alternative archiver."                                      "llvm-ar --version"     "$_pkg llvm"
+_check ccache     optional "External compile cache — complements thredr's own cache."   "ccache --version"     "$_pkg ccache"
+_check cosign     optional "Sigstore signer — for signing receipts."                    "cosign version"       ""
+printf '\n'
+
+# ----- linker capabilities (only if ld is present) ----------------------------
+if _have ld; then
+    printf '%sLinker capabilities%s\n' "$_C_BOLD" "$_C_RESET"
+    # Probe the linker by asking it to parse flags against /dev/null.
+    _probe_ld() {
+        flag="$1"; why="$2"
+        if printf 'int main(void){return 0;}\n' \
+            | "$THREDR_CC" -x c - "$flag" -o /dev/null 2>/dev/null; then
+            _ok "$flag"
+        else
+            _skip "$flag  $_C_DIM(not supported by this linker)$_C_RESET"
+        fi
+        # NOTE: explicit if/fi rather than a trailing test-and-short-circuit
+        # so the function always returns 0 — a bare && at end-of-function
+        # trips set -e.
+        if [ "$explain" = "1" ]; then
+            printf '       %s%s%s\n' "$_C_DIM" "$why" "$_C_RESET"
+        fi
+        return 0
+    }
+    _probe_ld "-Wl,--gc-sections"      "dead-section elimination"
+    _probe_ld "-Wl,--version-script=/dev/null" "ABI surface control"
+    _probe_ld "-Wl,-z,noexecstack"     "non-executable stack hardening"
+    _probe_ld "-Wl,--build-id=none"    "deterministic builds (no random build-id)"
+    printf '\n'
+fi
+
+# ----- profile sanity ---------------------------------------------------------
+printf '%sProfiles%s\n' "$_C_BOLD" "$_C_RESET"
+for p in default debug freestanding; do
+    if [ -f "$THREDR_SHARE/profiles/${p}.env" ]; then
+        _ok "$p"
+    else
+        _bad "$p  (missing $THREDR_SHARE/profiles/${p}.env)"
+        checks_failed=$((checks_failed + 1))
+    fi
+done
+printf '\n'
+
+# ----- final summary ----------------------------------------------------------
+# JSON path: restore stdout, emit a single object with all checks + summary.
+if [ "$json" = "1" ]; then
+    # Determine status: ok | ready (optionals missing) | not-ready.
+    if [ "$checks_failed" -eq 0 ] && [ "$checks_warned" -eq 0 ]; then
+        status="ok"
+    elif [ "$checks_failed" -eq 0 ]; then
+        status="ready"
+    else
+        status="not-ready"
+    fi
+    exec >&3
+    {
+        printf '{'
+        printf '"status":"%s",'        "$status"
+        printf '"version":"%s",'       "${THREDR_VERSION:-dev}"
+        printf '"os":"%s",'            "$(_os)"
+        printf '"arch":"%s",'          "$(uname -m 2>/dev/null || echo unknown)"
+        printf '"counts":{"total":%d,"failed":%d,"warned":%d},' \
+               "$checks_total" "$checks_failed" "$checks_warned"
+        printf '"checks":['
+        first=1
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            [ "$first" = "1" ] || printf ','
+            printf '%s' "$line"
+            first=0
+        done < "$json_entries"
+        printf ']'
+        printf '}\n'
+    }
+    [ "$status" = "not-ready" ] && exit 1
+    exit 0
+fi
+
+printf '%s───────────────────────────────────────────────────────────────%s\n' "$_C_DIM" "$_C_RESET"
+if [ "$checks_failed" -eq 0 ] && [ "$checks_warned" -eq 0 ]; then
+    printf '%s✓ all clear%s  %s%d checks passed%s\n' \
+        "$_C_GREEN" "$_C_RESET" "$_C_DIM" "$checks_total" "$_C_RESET"
+    exit 0
+elif [ "$checks_failed" -eq 0 ]; then
+    printf '%s✓ ready%s  %s%d optional tools not installed (features will be skipped)%s\n' \
+        "$_C_GREEN" "$_C_RESET" "$_C_DIM" "$checks_warned" "$_C_RESET"
+    # Explicit if/fi — see the _probe_ld note above; a trailing test-and
+    # short-circuit as the last statement returns the test's exit code,
+    # which set -e treats as fatal.
+    if [ -n "$missing_optional" ]; then
+        printf '  optional:%s\n' "$missing_optional"
+    fi
+    exit 0
+else
+    printf '%s✗ not ready%s  %s%d required tool(s) missing%s\n' \
+        "$_C_RED" "$_C_RESET" "$_C_DIM" "$checks_failed" "$_C_RESET"
+    printf '  missing:%s\n' "$missing_required"
+    if [ "$fix" = "0" ]; then
+        printf '\n  Re-run with %sthredr doctor --fix%s for install commands.\n' \
+            "$_C_BOLD" "$_C_RESET"
+    fi
+    exit 1
+fi

@@ -1,0 +1,137 @@
+#!/bin/sh
+# thredr-link-wrap — bring a foreign artifact under thredr's identity model.
+#
+# Does not modify the artifact. Computes its SHA, scans its surface, writes
+# a receipt as if thredr had built it — but marks the build inputs as
+# external/foreign. Optional --seal writes a surface.lock that locks the
+# artifact's identity for future wraps.
+#
+# Use case: pin a vendor binary or prebuilt SDK into your surface contract
+# universe without owning the build of it. A future re-wrap that produces
+# a different surface will fail unless --accept-change is passed.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+# ----- flag parsing -----------------------------------------------------------
+artifact=""
+as_version=""
+origin=""
+license=""
+seal=0
+accept_change=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --as-version=*)  as_version="${1#--as-version=}" ;;
+        --origin=*)      origin="${1#--origin=}" ;;
+        --license=*)     license="${1#--license=}" ;;
+        --seal)          seal=1 ;;
+        --accept-change) accept_change=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr link wrap [--as-version=X.Y.Z] [--origin=<url|name>]
+                        [--license=<spdx>]   [--seal] [--accept-change]
+                        <artifact>
+
+  Compute SHA, scan surface, write a foreign-input receipt. Does not
+  modify the artifact.
+
+  --as-version=v   version label recorded in the receipt
+  --origin=...     where the artifact came from (URL, vendor, build job)
+  --license=spdx   SPDX license identifier of the artifact
+  --seal           write a .surface.lock and fail future wraps that drift
+  --accept-change  acknowledge a sealed-surface change and re-seal
+EOF
+            exit 0 ;;
+        --*) _die "link wrap: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "link wrap: missing artifact argument"
+[ -f "$artifact" ] || _die "link wrap: not a file: $artifact"
+
+# Detect artifact kind (informational only — wrap doesn't change behavior on it).
+kind="unknown"
+case "$artifact" in
+    *.so|*.so.*) kind="shared" ;;
+    *.a)         kind="static" ;;
+    *.o)         kind="object" ;;
+esac
+
+state_dir="${THREDR_STATE_DIR:-.thredr}"
+mkdir -p "$state_dir/receipts"
+basename_art="$(basename "$artifact")"
+
+surface_file="$state_dir/receipts/${basename_art}.surface"
+receipt_file="$state_dir/receipts/${basename_art}.receipt.txt"
+lock_file="$state_dir/receipts/${basename_art}.surface.lock"
+
+export THREDR_STAGE="wrap"
+
+# ----- scan ------------------------------------------------------------------
+"$THREDR_LIBEXEC/thredr-surface-scan" "$artifact" > "$surface_file"
+sym_count=$(wc -l <"$surface_file" | awk '{print $1}')
+
+art_sha=$(_sha256 "$artifact")
+art_size=$(_filesize "$artifact")
+
+# ----- seal check ------------------------------------------------------------
+# If a lock exists, the new surface must match it unless --accept-change.
+if [ -f "$lock_file" ]; then
+    if ! cmp -s "$surface_file" "$lock_file"; then
+        if [ "$accept_change" != "1" ]; then
+            _bad "wrap: surface differs from sealed lock"
+            printf '  current surface: %s\n' "$surface_file" >&2
+            printf '  sealed   lock:    %s\n' "$lock_file" >&2
+            printf '\n  re-run with --accept-change to update the lock.\n' >&2
+            exit 2
+        fi
+        _warn "surface differs from sealed lock; re-sealing with --accept-change"
+    fi
+fi
+
+# ----- seal write ------------------------------------------------------------
+if [ "$seal" = "1" ]; then
+    cp "$surface_file" "$lock_file"
+fi
+
+# ----- receipt ---------------------------------------------------------------
+tmp_receipt="$(_tmp)"
+trap 'rm -f "$tmp_receipt"' EXIT INT TERM
+
+_pad() { printf '%-12s' "$1"; }
+
+seal_status="(unsealed)"
+[ -f "$lock_file" ] && seal_status="sealed → $lock_file"
+
+{
+    printf -- '─── THREDR RECEIPT · link wrap ────────────────────────────────\n'
+    printf '  %s%s\n'         "$(_pad artifact)"  "$basename_art"
+    printf '  %s%s bytes\n'   "$(_pad size)"      "$art_size"
+    printf '  %s%s\n'         "$(_pad sha256)"    "$art_sha"
+    printf '  %s%s\n'         "$(_pad kind)"      "$kind"
+    [ -n "$as_version" ] && printf '  %s%s\n' "$(_pad version)" "$as_version"
+    [ -n "$origin" ]     && printf '  %s%s\n' "$(_pad origin)"  "$origin"
+    [ -n "$license" ]    && printf '  %s%s\n' "$(_pad license)" "$license"
+    printf '  %s%s\n'         "$(_pad input)"     "external/foreign"
+    printf '  %s%s exported symbol(s)\n' "$(_pad surface)" "$sym_count"
+    printf '  %s%s\n'         "$(_pad seal)"      "$seal_status"
+    printf '  %s%s\n'         "$(_pad recorded)"  "$(_utc_iso)"
+    printf '  %s%s\n'         "$(_pad source_date)" "${SOURCE_DATE_EPOCH:-0}"
+    printf -- '───────────────────────────────────────────────────────────────\n'
+} > "$tmp_receipt"
+
+_atomic_mv "$tmp_receipt" "$receipt_file"
+trap - EXIT INT TERM
+
+cat "$receipt_file"
+printf '\n'
+_log "wrapped → $artifact ($sym_count exported, $seal_status)"

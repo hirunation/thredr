@@ -1,0 +1,87 @@
+#!/bin/sh
+# thredr-demo — visible value in one command.
+#
+# Scaffolds a sample project in a tmpdir, builds it, scans the surface,
+# verifies determinism, prints the receipt. Everything you'd see in a
+# real workflow, in ~5 seconds, with nothing left in your filesystem.
+#
+# Use --keep to retain the workspace afterwards (useful for showing
+# someone what the output looks like).
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+export THREDR_LIBEXEC THREDR_HOME
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+# ----- flag parsing -----------------------------------------------------------
+keep=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --keep)    keep=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr demo [--keep]
+
+  Scaffolds, builds, scans, and verifies a sample project in a tmpdir.
+  Demonstrable value in one command.
+
+  --keep   leave the workspace in place when done (printed at the end)
+EOF
+            exit 0 ;;
+        *) _die "demo: unknown flag: $1" ;;
+    esac
+    shift
+done
+
+ws="$(mktemp -d "${TMPDIR:-/tmp}/thredr-demo.XXXXXXXX")"
+if [ "$keep" = "0" ]; then
+    trap 'rm -rf "$ws"' EXIT INT TERM
+fi
+
+thredr_bin="$THREDR_HOME/bin/thredr"
+[ -x "$thredr_bin" ] || thredr_bin=$(command -v thredr)
+
+_section() {
+    printf '\n  %s%s%s  %s%s%s\n' \
+        "$_C_BOLD" "$1" "$_C_RESET" \
+        "$_C_DIM" "$2" "$_C_RESET"
+}
+
+# ----- 1. scaffold ------------------------------------------------------------
+_section "1." "scaffold a project in $ws"
+( cd "$ws" && "$thredr_bin" init --name=demo >/dev/null )
+printf '       %sthredr.toml · materials/demo.{c,h} · .gitignore%s\n' \
+    "$_C_DIM" "$_C_RESET"
+
+# ----- 2. build ---------------------------------------------------------------
+_section "2." "build a static library"
+( cd "$ws" && "$thredr_bin" build --type=static 2>&1 ) \
+    | sed -n '/\[/,$ p' | head -20
+
+# ----- 3. surface -------------------------------------------------------------
+_section "3." "inspect the exported surface"
+( cd "$ws" && "$thredr_bin" surface scan ./build/libdemo.a ) \
+    | sed 's/^/       /'
+
+# ----- 4. verify --------------------------------------------------------------
+_section "4." "prove determinism by rebuilding in a fresh workspace"
+verify_out=$( cd "$ws" && "$thredr_bin" verify ./build/libdemo.a 2>&1 ) || true
+printf '%s\n' "$verify_out" | sed -n '/✓\|✗\|DETERMINISTIC\|DRIFT/p' | sed 's/^/       /'
+
+# ----- 5. release -------------------------------------------------------------
+_section "5." "bundle for distribution"
+( cd "$ws" && "$thredr_bin" release --version=1.0.0 ./build/libdemo.a >/dev/null )
+printf '       %s%s/release/demo-1.0.0/%s\n' "$_C_DIM" "$ws" "$_C_RESET"
+find "$ws/release/demo-1.0.0/" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null \
+    | LC_ALL=C sort | sed 's/^/         /'
+
+# ----- 6. summary -------------------------------------------------------------
+printf '\n  %sthat'\''s thredr.%s  %srun '\''thredr help'\'' to drive it yourself%s\n\n' \
+    "$_C_BOLD" "$_C_RESET" "$_C_DIM" "$_C_RESET"
+
+if [ "$keep" = "1" ]; then
+    printf '  %skept workspace at: %s%s\n\n' "$_C_DIM" "$ws" "$_C_RESET"
+fi

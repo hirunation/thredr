@@ -1,0 +1,195 @@
+#!/bin/sh
+# thredr-release — bundle an artifact + its metadata for distribution.
+#
+# Produces a self-contained directory:
+#
+#   release/<name>-<version>/
+#     <artifact>                 (the .a, .so, or .super.o)
+#     <artifact>.surface         (current exported symbols)
+#     <artifact>.surface.lock    (if the project has one)
+#     <artifact>.receipt.txt     (human-readable build receipt)
+#     <artifact>.slsa.json       (SLSA v1.0 in-toto attestation)
+#     <artifact>.slsa.json.sig   (cosign signature, if present)
+#     MANIFEST.txt               (sha256s + sizes of everything above)
+#
+# One command from "I built it" to "I can ship it." With --archive, also
+# emits a .tar.gz of the release dir, deterministically packaged.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+# ----- flag parsing -----------------------------------------------------------
+artifact=""
+version=""
+out_root="./release"
+archive=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output-dir=*) out_root="${1#--output-dir=}" ;;
+        --version=*)    version="${1#--version=}" ;;
+        --archive)      archive=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr release [--output-dir=./release] [--version=X.Y.Z] [--archive]
+                      <artifact>
+
+  Bundles an artifact + receipt + SLSA + surface + lock + signature into
+  release/<name>-<version>/. With --archive, also writes a .tar.gz.
+
+  --version=v       version label for the release dir (default: from receipt)
+  --output-dir=dir  parent dir for the release (default: ./release)
+  --archive         also emit a deterministic .tar.gz of the release dir
+EOF
+            exit 0 ;;
+        --*) _die "release: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "release: missing artifact argument"
+[ -f "$artifact" ] || _die "release: not a file: $artifact"
+
+basename_art=$(basename "$artifact")
+
+# Anchor SOURCE_DATE_EPOCH to the build's recorded epoch (from SLSA receipt)
+# so two releases of the same artifact produce byte-identical bundles. If no
+# SLSA is on hand, fall back to the artifact's own mtime.
+_slsa_for_sde="${THREDR_STATE_DIR:-.thredr}/receipts/${basename_art}.slsa.json"
+if [ -f "$_slsa_for_sde" ] && _have jq; then
+    _sde=$(jq -r '.predicate.buildDefinition.externalParameters.sourceDateEpoch // empty' "$_slsa_for_sde" 2>/dev/null || true)
+fi
+if [ -z "${_sde:-}" ]; then
+    _sde=$(date -u -r "$artifact" +%s 2>/dev/null \
+           || stat -c %Y "$artifact" 2>/dev/null \
+           || echo 0)
+fi
+export SOURCE_DATE_EPOCH="$_sde"
+state_dir="${THREDR_STATE_DIR:-.thredr}"
+state_receipts="$state_dir/receipts"
+
+# Source artifact's auxiliary files. Each is "include if present"; only the
+# artifact itself is required.
+src_surface="$state_receipts/${basename_art}.surface"
+src_lock="${THREDR_SURFACE_LOCK:-./surface.lock}"
+src_receipt="$state_receipts/${basename_art}.receipt.txt"
+src_slsa="$state_receipts/${basename_art}.slsa.json"
+src_sig="$state_receipts/${basename_art}.slsa.json.sig"
+
+# ----- derive release name + version -----------------------------------------
+# Name: strip the type-specific suffix.
+case "$basename_art" in
+    lib*.a)         release_name="${basename_art#lib}"; release_name="${release_name%.a}" ;;
+    lib*.so.*)      release_name="${basename_art#lib}"; release_name="${release_name%%.so.*}" ;;
+    lib*.so)        release_name="${basename_art#lib}"; release_name="${release_name%.so}" ;;
+    *.super.o)      release_name="${basename_art%.super.o}" ;;
+    *)              release_name="${basename_art%.*}" ;;
+esac
+
+# Version: --version > artifact filename (.so.X.Y.Z) > receipt > "0.0.0"
+if [ -z "$version" ]; then
+    case "$basename_art" in
+        *.so.*) version="${basename_art##*.so.}" ;;
+    esac
+fi
+if [ -z "$version" ] && [ -f "$src_slsa" ] && _have jq; then
+    version=$(jq -r '.predicate.buildDefinition.externalParameters.version // ""' "$src_slsa" 2>/dev/null || true)
+fi
+[ -n "$version" ] || version="0.0.0"
+
+# ----- assemble the bundle ----------------------------------------------------
+export THREDR_STAGE="release"
+
+bundle_dir="$out_root/${release_name}-${version}"
+rm -rf "$bundle_dir"
+mkdir -p "$bundle_dir"
+
+# Required: the artifact itself.
+cp "$artifact" "$bundle_dir/$basename_art"
+
+# Surface — generate fresh if not cached (so a release without prior scan still works).
+if [ -f "$src_surface" ]; then
+    cp "$src_surface" "$bundle_dir/${basename_art}.surface"
+else
+    "$THREDR_LIBEXEC/thredr-surface-scan" "$artifact" > "$bundle_dir/${basename_art}.surface"
+fi
+
+included="artifact surface"
+
+# Surface lock — optional.
+if [ -f "$src_lock" ]; then
+    cp "$src_lock" "$bundle_dir/${basename_art}.surface.lock"
+    included="$included lock"
+fi
+
+# Receipt — generate fresh if missing.
+if [ -f "$src_receipt" ]; then
+    cp "$src_receipt" "$bundle_dir/${basename_art}.receipt.txt"
+    included="$included receipt"
+else
+    "$THREDR_LIBEXEC/thredr-receipt-show" "$artifact" >/dev/null 2>&1 || true
+    if [ -f "$src_receipt" ]; then
+        cp "$src_receipt" "$bundle_dir/${basename_art}.receipt.txt"
+        included="$included receipt"
+    fi
+fi
+
+# SLSA attestation — optional.
+if [ -f "$src_slsa" ]; then
+    cp "$src_slsa" "$bundle_dir/${basename_art}.slsa.json"
+    included="$included slsa"
+fi
+
+# Signature — optional.
+if [ -f "$src_sig" ]; then
+    cp "$src_sig" "$bundle_dir/${basename_art}.slsa.json.sig"
+    included="$included signature"
+fi
+
+# ----- MANIFEST.txt -----------------------------------------------------------
+manifest="$bundle_dir/MANIFEST.txt"
+
+_pad() { printf '%-20s' "$1"; }
+
+{
+    printf -- '─── THREDR RELEASE BUNDLE ─────────────────────────────────────\n'
+    printf '  %s%s\n' "$(_pad name)"        "$release_name"
+    printf '  %s%s\n' "$(_pad version)"     "$version"
+    printf '  %s%s\n' "$(_pad bundled)"     "$(_utc_iso)"
+    printf '  %s%s\n' "$(_pad source_date)" "${SOURCE_DATE_EPOCH:-0}"
+    printf '  %s%s\n' "$(_pad contents)"    "$included"
+    printf -- '─── files ─────────────────────────────────────────────────────\n'
+
+    # Walk the bundle in deterministic order. Show "<sha256>  <size>B  <name>".
+    find "$bundle_dir" -maxdepth 1 -type f ! -name MANIFEST.txt | LC_ALL=C sort \
+        | while IFS= read -r f; do
+            sha=$(_sha256 "$f")
+            size=$(_filesize "$f")
+            printf '  %s  %8sB  %s\n' "$sha" "$size" "$(basename "$f")"
+        done
+
+    printf -- '───────────────────────────────────────────────────────────────\n'
+} > "$manifest"
+
+# ----- optional: deterministic tarball ----------------------------------------
+if [ "$archive" = "1" ]; then
+    archive_out="${bundle_dir%/}.tar.gz"
+    # Deterministic tar: pin mtime via SOURCE_DATE_EPOCH; sort entries; strip
+    # owner / numeric uids; pin gzip's embedded mtime via -n.
+    # The recipe is verbose but produces byte-identical .tar.gz across runs.
+    ( cd "$out_root" \
+      && tar --sort=name \
+             --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+             --owner=0 --group=0 --numeric-owner \
+             -cf - "${release_name}-${version}" \
+        | gzip -n -9 > "$(basename "$archive_out")" )
+    _log "archive → $archive_out"
+fi
+
+# ----- summary ----------------------------------------------------------------
+cat "$manifest"
+printf '\n'
+_log "release → $bundle_dir"

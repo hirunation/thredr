@@ -1,0 +1,57 @@
+#!/bin/sh
+# thredr-surface-lock — write a surface.lock file from an artifact.
+#
+# Output: ./surface.lock (or whatever --output names). One symbol per line,
+# format identical to thredr-surface-scan output, plus a one-line header
+# comment that names the artifact and a timestamp (honoring SOURCE_DATE_EPOCH).
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+artifact=""
+output="./surface.lock"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output=*) output="${1#--output=}" ;;
+        -o)         shift; output="$1" ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr surface lock <artifact> [--output=<file>]
+
+Writes ./surface.lock by default. Use -o or --output= to choose a path.
+EOF
+            exit 0 ;;
+        --*) _die "surface lock: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "surface lock: missing artifact argument"
+[ -f "$artifact" ] || _die "surface lock: not a file: $artifact"
+
+mkdir -p "$(dirname "$output")"
+tmp="$(_tmp)"
+trap 'rm -f "$tmp"' EXIT INT TERM
+
+# Header comment + scan. The header makes the file self-describing when
+# someone cats surface.lock for the first time.
+{
+    printf '# thredr surface.lock\n'
+    printf '# artifact: %s\n' "$artifact"
+    printf '# locked:   %s\n' "$(_utc_iso)"
+    printf '# format:   <symbol> <type-letter>  (LC_ALL=C sorted)\n'
+    printf '#\n'
+    "$THREDR_LIBEXEC/thredr-surface-scan" "$artifact"
+} > "$tmp"
+
+_atomic_mv "$tmp" "$output"
+trap - EXIT INT TERM
+
+count=$(grep -cv '^#' "$output" || echo 0)
+printf '  %s✓ locked%s  %s%s%s  %s(%d symbol(s))%s\n' \
+    "$_C_GREEN" "$_C_RESET" \
+    "$_C_BOLD" "$output" "$_C_RESET" \
+    "$_C_DIM" "$count" "$_C_RESET"

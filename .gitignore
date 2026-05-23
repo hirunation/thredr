@@ -1,0 +1,24 @@
+# thredr-specific
+.thredr/
+.thredr_cache/
+build/
+dist/
+release/
+
+# Build artifacts
+*.o
+*.ll
+*.bc
+*.a
+*.so
+*.so.*
+*.dylib
+*.exe
+
+# Editor / OS noise
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+.claude/

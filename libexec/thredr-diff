@@ -1,0 +1,179 @@
+#!/bin/sh
+# thredr-diff — compare two artifacts at the artifact level.
+#
+# Reports:
+#   - SHA256 + size of each
+#   - SONAME (for .so) — flagged if different
+#   - Archive members (for .a) — added / removed
+#   - Surface diff (added / removed / changed symbols)
+#
+# Exit codes match `thredr surface diff`:
+#   0  artifacts are equivalent (identical surface, same kind)
+#   1  additive only (new symbols/members, none removed)
+#   2  breaking (symbols/members removed, type changed, soname changed)
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+# ----- flag parsing -----------------------------------------------------------
+a=""; b=""
+strict=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --strict)   strict=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr diff [--strict] <old> <new>
+
+  Compare two artifacts side-by-side: bytes, SONAME, archive members,
+  symbol surface. Exit code:
+    0  identical or no breaking change
+    1  additive only
+    2  breaking (--strict promotes 1 → 2)
+EOF
+            exit 0 ;;
+        --*) _die "diff: unknown flag: $1" ;;
+        *)
+            if   [ -z "$a" ]; then a="$1"
+            elif [ -z "$b" ]; then b="$1"
+            else _die "diff: too many arguments"
+            fi ;;
+    esac
+    shift
+done
+
+[ -n "$a" ] && [ -n "$b" ] || _die "diff: need two artifacts (old, new)"
+[ -f "$a" ] || _die "diff: not a file: $a"
+[ -f "$b" ] || _die "diff: not a file: $b"
+
+# Detect kinds.
+_kind() {
+    case "$1" in
+        *.so|*.so.*) printf 'shared\n' ;;
+        *.a)         printf 'static\n' ;;
+        *.o)         printf 'object\n' ;;
+        *)           printf 'unknown\n' ;;
+    esac
+}
+kind_a=$(_kind "$a")
+kind_b=$(_kind "$b")
+
+# Identifiers.
+sha_a=$(_sha256 "$a"); size_a=$(_filesize "$a")
+sha_b=$(_sha256 "$b"); size_b=$(_filesize "$b")
+size_delta=$((size_b - size_a))
+size_sign=""
+[ "$size_delta" -gt 0 ] && size_sign="+"
+
+# Quick exit: bit-identical.
+if [ "$sha_a" = "$sha_b" ]; then
+    printf '\n  %sARTIFACT DIFF%s  %s%s%s  %s→%s  %s%s%s\n\n' \
+        "$_C_BOLD" "$_C_RESET" "$_C_DIM" "$a" "$_C_RESET" \
+        "$_C_DIM" "$_C_RESET" "$_C_DIM" "$b" "$_C_RESET"
+    printf '  %s✓ bit-identical%s  %s%s%s\n\n' \
+        "$_C_GREEN" "$_C_RESET" "$_C_BOLD" "$sha_a" "$_C_RESET"
+    exit 0
+fi
+
+# ----- header ----------------------------------------------------------------
+printf '\n  %sARTIFACT DIFF%s  %s%s%s  %s→%s  %s%s%s\n\n' \
+    "$_C_BOLD" "$_C_RESET" "$_C_DIM" "$a" "$_C_RESET" \
+    "$_C_DIM" "$_C_RESET" "$_C_DIM" "$b" "$_C_RESET"
+
+_pad() { printf '%-10s' "$1"; }
+
+printf '  %s%s  %s\n' "$(_pad "kind")"   "$kind_a"  "$kind_b"
+printf '  %s%s  %s\n' "$(_pad "size")"   "${size_a}B" "${size_b}B (${size_sign}${size_delta})"
+printf '  %s%s\n'     "$(_pad "sha256")" "$sha_a"
+printf '  %s%s\n'     "$(_pad "")"       "$sha_b"
+printf '\n'
+
+# Track severity. 0 = same, 1 = additive, 2 = breaking.
+severity=0
+# Note: cannot use `[ ... ] && severity=$1` here — when the test is false,
+# the function returns 1 and set -e kills the script. Use if/fi.
+_bump() {
+    if [ "$severity" -lt "$1" ]; then severity="$1"; fi
+}
+
+# Different kinds is a breaking change.
+if [ "$kind_a" != "$kind_b" ]; then
+    printf '  %s✗ kind changed%s  %s → %s\n\n' \
+        "$_C_RED" "$_C_RESET" "$kind_a" "$kind_b"
+    severity=2
+fi
+
+# ----- SONAME comparison (shared only) ---------------------------------------
+if [ "$kind_a" = "shared" ] && [ "$kind_b" = "shared" ] && _have readelf; then
+    soname_a=$(readelf -d "$a" 2>/dev/null | awk -F'[][]' '/\(SONAME\)/{print $2; exit}')
+    soname_b=$(readelf -d "$b" 2>/dev/null | awk -F'[][]' '/\(SONAME\)/{print $2; exit}')
+    if [ "$soname_a" != "$soname_b" ]; then
+        printf '  %s~ soname changed%s  %s → %s\n\n' \
+            "$_C_YELLOW" "$_C_RESET" "${soname_a:-(none)}" "${soname_b:-(none)}"
+        _bump 2
+    fi
+fi
+
+# ----- archive member comparison (static only) -------------------------------
+if [ "$kind_a" = "static" ] && [ "$kind_b" = "static" ] && _have ar; then
+    tmp_mem="$(_tmpdir)"
+    trap 'rm -rf "$tmp_mem"' EXIT INT TERM
+    ar -t "$a" 2>/dev/null | LC_ALL=C sort -u > "$tmp_mem/a.members"
+    ar -t "$b" 2>/dev/null | LC_ALL=C sort -u > "$tmp_mem/b.members"
+
+    mem_added=$(LC_ALL=C   comm -13 "$tmp_mem/a.members" "$tmp_mem/b.members")
+    mem_removed=$(LC_ALL=C comm -23 "$tmp_mem/a.members" "$tmp_mem/b.members")
+
+    n_add=$(printf '%s' "$mem_added"   | grep -c '.' || true)
+    n_rem=$(printf '%s' "$mem_removed" | grep -c '.' || true)
+
+    if [ "$n_add" != "0" ] || [ "$n_rem" != "0" ]; then
+        printf '  %sarchive members%s\n' "$_C_BOLD" "$_C_RESET"
+        if [ "$n_add" != "0" ]; then
+            printf '    %s+ added (%d)%s\n' "$_C_GREEN" "$n_add" "$_C_RESET"
+            printf '%s\n' "$mem_added" | grep -v '^$' | sed 's/^/        + /'
+            _bump 1
+        fi
+        if [ "$n_rem" != "0" ]; then
+            printf '    %s- removed (%d)%s\n' "$_C_RED" "$n_rem" "$_C_RESET"
+            printf '%s\n' "$mem_removed" | grep -v '^$' | sed 's/^/        - /'
+            _bump 2
+        fi
+        printf '\n'
+    fi
+fi
+
+# ----- surface diff (always) -------------------------------------------------
+# Run surface-diff to a temp file so we can capture its exit code cleanly.
+# (POSIX sh has no PIPESTATUS; running in a pipe loses the exit code.)
+printf '  %ssymbol surface%s\n' "$_C_BOLD" "$_C_RESET"
+surf_out="$(_tmp)"
+trap 'rm -rf "$tmp_mem" "$surf_out"' EXIT INT TERM 2>/dev/null || \
+    trap 'rm -f "$surf_out"' EXIT INT TERM
+set +e
+"$THREDR_LIBEXEC/thredr-surface-diff" "$a" "$b" > "$surf_out" 2>&1
+surf_rc=$?
+set -e
+# Re-emit relevant lines from the surface-diff output, indented one more level.
+sed -n '/✓ identical/p; /^  + added/p; /^  - removed/p; /^  ~ changed/p; /^      [+-~]/p' "$surf_out" \
+    | sed 's/^/    /'
+case "$surf_rc" in
+    1) _bump 1 ;;
+    2) _bump 2 ;;
+esac
+printf '\n'
+
+# ----- final verdict ---------------------------------------------------------
+case "$severity" in
+    0) printf '  %s✓ equivalent (no surface change; bytes differ)%s\n\n' \
+            "$_C_GREEN" "$_C_RESET" ;;
+    1) printf '  %s+ additive%s  %s(surface or members added; none removed)%s\n\n' \
+            "$_C_GREEN" "$_C_RESET" "$_C_DIM" "$_C_RESET"
+       [ "$strict" = "1" ] && severity=2 ;;
+    2) printf '  %s✗ BREAKING%s  %s(symbols/members removed, type or soname changed)%s\n\n' \
+            "$_C_RED" "$_C_RESET" "$_C_DIM" "$_C_RESET" ;;
+esac
+
+exit "$severity"

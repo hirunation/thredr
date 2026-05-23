@@ -1,0 +1,280 @@
+#!/bin/sh
+# thredr-link-split — partition one artifact into N along a surface manifest.
+#
+# The inverse of `thredr link compose`. Reads a manifest that names each
+# partition and the symbols (or globs) it owns, then produces one output
+# artifact per partition, each with its symbol surface trimmed to the
+# partition's set.
+#
+# Manifest format (.ini-style):
+#
+#   [stable]
+#   foo_init
+#   foo_run
+#   bar
+#
+#   [next]
+#   unstable_*
+#
+#   [plugin]
+#   plugin_*
+#
+# Lines are symbol names; * and ? are shell-style globs. Comments start
+# with #. The section name is the partition name; output filenames are
+# derived from the input + "-<partition>" + the input's extension.
+#
+# Symbol coverage:
+#   --strict       every exported symbol must appear in exactly one partition
+#   --default=N    uncovered symbols land in partition N (created if absent)
+#   (neither)      uncovered symbols warn but are silently dropped
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+# ----- flag parsing -----------------------------------------------------------
+artifact=""
+manifest=""
+output_dir=""
+default_part=""
+strict=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --manifest=*)   manifest="${1#--manifest=}" ;;
+        --output-dir=*) output_dir="${1#--output-dir=}" ;;
+        --default=*)    default_part="${1#--default=}" ;;
+        --strict)       strict=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr link split --manifest=<file> --output-dir=<dir>
+                         [--default=<partition>] [--strict]
+                         <artifact>
+
+  --manifest=<file>    ini-style partition manifest (see below)
+  --output-dir=<dir>   where partitioned artifacts land
+  --default=<name>     uncovered symbols go to this partition
+  --strict             fail if any exported symbol is uncovered
+
+  Manifest format:
+    [partition-name]
+    sym_name        # exact match
+    sym_prefix_*    # shell glob
+    # comment
+
+  Output files: <basename>-<partition>.<ext> per partition.
+EOF
+            exit 0 ;;
+        --*) _die "link split: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ]   || _die "link split: missing artifact argument"
+[ -f "$artifact" ]   || _die "link split: not a file: $artifact"
+[ -n "$manifest" ]   || _die "link split: --manifest is required"
+[ -f "$manifest" ]   || _die "link split: manifest not found: $manifest"
+[ -n "$output_dir" ] || _die "link split: --output-dir is required"
+_have objcopy        || _die "link split: objcopy is required"
+
+# Detect extension for output naming.
+ext=""
+case "$artifact" in
+    *.so.*)      ext="${artifact##*.so.}"; ext=".so.$ext" ;;
+    *.so)        ext=".so" ;;
+    *.a)         ext=".a" ;;
+    *.o)         ext=".o" ;;
+    *)           _warn "split: unrecognized extension; outputs will have no extension" ;;
+esac
+stem="$(basename "$artifact")"
+case "$stem" in
+    lib*) stem="${stem#lib}" ;;
+esac
+stem="${stem%"$ext"}"
+
+# ----- parse the manifest ----------------------------------------------------
+# Emit one "partition glob" line per pattern, in encounter order. Section
+# header "[name]" sets the partition for subsequent lines until the next
+# header. We accumulate into a temp file we can read multiple times.
+manifest_parsed="$(_tmp)"
+trap 'rm -f "$manifest_parsed"' EXIT INT TERM
+
+awk '
+    /^[[:space:]]*$/   { next }
+    /^[[:space:]]*#/   { next }
+    /^\[.*\][[:space:]]*$/ {
+        name = $0
+        sub(/^\[/, "", name); sub(/\][[:space:]]*$/, "", name)
+        sub(/[[:space:]].*$/, "", name)
+        current = name
+        next
+    }
+    {
+        if (current == "") next  # ignore lines before any section
+        # Strip inline comments and surrounding whitespace.
+        sub(/[[:space:]]*#.*$/, "")
+        sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
+        if ($0 == "") next
+        printf "%s\t%s\n", current, $0
+    }
+' "$manifest" > "$manifest_parsed"
+
+[ -s "$manifest_parsed" ] || _die "link split: manifest has no partitions"
+
+# Distinct partition names, in order of first appearance.
+partitions="$(_tmp)"
+trap 'rm -f "$manifest_parsed" "$partitions"' EXIT INT TERM
+awk -F '\t' '!seen[$1]++ { print $1 }' "$manifest_parsed" > "$partitions"
+part_count=$(wc -l <"$partitions" | awk '{print $1}')
+
+# ----- enumerate the input's exported symbols --------------------------------
+state_dir="${THREDR_STATE_DIR:-.thredr}"
+mkdir -p "$state_dir/receipts" "$output_dir"
+
+input_surface="$(_tmp)"
+input_names="$(_tmp)"
+trap 'rm -f "$manifest_parsed" "$partitions" "$input_surface" "$input_names"' \
+    EXIT INT TERM
+
+"$THREDR_LIBEXEC/thredr-surface-scan" "$artifact" > "$input_surface"
+awk '{print $1}' "$input_surface" | LC_ALL=C sort -u > "$input_names"
+
+input_sha=$(_sha256 "$artifact")
+
+# ----- build per-partition keep files ----------------------------------------
+# For each partition, expand its globs against the input's symbol set.
+# A symbol can match multiple partitions; we record that as a strict-mode
+# error rather than silently duplicating.
+
+# Sentinel directory of per-partition keep lists, plus an "assignment" file
+# that maps every covered symbol to a list of partitions claiming it.
+work="$(_tmpdir)"
+trap 'rm -rf "$manifest_parsed" "$partitions" "$input_surface" "$input_names" "$work"' \
+    EXIT INT TERM
+
+# assignment: one line per (symbol, partition).
+assignment="$work/assignment"
+: > "$assignment"
+
+while IFS= read -r part; do
+    # Patterns belonging to this partition.
+    awk -F '\t' -v p="$part" '$1 == p { print $2 }' "$manifest_parsed" \
+        > "$work/$part.patterns"
+
+    # Expand patterns to symbols by matching against input_names.
+    awk -v pf="$work/$part.patterns" '
+        BEGIN {
+            pn = 0
+            while ((getline line < pf) > 0) {
+                # Convert shell glob to ERE.
+                g = line
+                gsub(/\./, "\\.", g)
+                gsub(/\*/, ".*",  g)
+                gsub(/\?/, ".",   g)
+                pat[pn++] = "^" g "$"
+            }
+            close(pf)
+        }
+        {
+            for (i = 0; i < pn; i++) {
+                if ($0 ~ pat[i]) { print $0; next }
+            }
+        }
+    ' "$input_names" | LC_ALL=C sort -u > "$work/$part.keep"
+
+    # Record assignment.
+    awk -v p="$part" '{ print $0 "\t" p }' "$work/$part.keep" >> "$assignment"
+done < "$partitions"
+
+# ----- coverage analysis -----------------------------------------------------
+covered_names="$work/covered"
+awk '{ print $1 }' "$assignment" | LC_ALL=C sort -u > "$covered_names"
+
+uncovered=$(LC_ALL=C comm -23 "$input_names" "$covered_names" || true)
+duplicates=$(awk '{ print $1 }' "$assignment" | LC_ALL=C sort | uniq -d || true)
+
+if [ -n "$duplicates" ]; then
+    _bad "link split: symbols claimed by multiple partitions:"
+    printf '%s\n' "$duplicates" | sed 's/^/    /' | head -20 >&2
+    exit 2
+fi
+
+if [ -n "$uncovered" ]; then
+    if [ -n "$default_part" ]; then
+        # Send uncovered to the default partition. Append to its keep file
+        # (creating one if the partition wasn't in the manifest).
+        printf '%s\n' "$uncovered" >> "$work/$default_part.keep"
+        # Re-sort to keep the keep file canonical.
+        LC_ALL=C sort -u "$work/$default_part.keep" > "$work/$default_part.keep.s"
+        _atomic_mv "$work/$default_part.keep.s" "$work/$default_part.keep"
+        # If $default_part isn't already in $partitions, add it.
+        if ! grep -qx "$default_part" "$partitions"; then
+            printf '%s\n' "$default_part" >> "$partitions"
+            part_count=$((part_count + 1))
+        fi
+    elif [ "$strict" = "1" ]; then
+        _bad "link split: --strict — exported symbols not in any partition:"
+        printf '%s\n' "$uncovered" | sed 's/^/    /' | head -20 >&2
+        exit 2
+    else
+        miss_count=$(printf '%s\n' "$uncovered" | wc -l | awk '{print $1}')
+        _warn "split: $miss_count exported symbol(s) uncovered (will be localized in every output)"
+    fi
+fi
+
+# ----- produce one artifact per partition ------------------------------------
+export THREDR_STAGE="split"
+produced=""
+while IFS= read -r part; do
+    keep="$work/$part.keep"
+    out="${output_dir}/${stem}-${part}${ext}"
+    if [ ! -s "$keep" ]; then
+        _warn "partition '$part' is empty — skipping (no output)"
+        continue
+    fi
+    objcopy --keep-global-symbols="$keep" "$artifact" "$out" \
+        || _die "link split: objcopy failed for partition $part"
+
+    # Per-partition receipt.
+    part_surface="$state_dir/receipts/$(basename "$out").surface"
+    part_receipt="$state_dir/receipts/$(basename "$out").receipt.txt"
+    "$THREDR_LIBEXEC/thredr-surface-scan" "$out" > "$part_surface"
+
+    out_sha=$(_sha256 "$out")
+    out_size=$(_filesize "$out")
+    sym_count=$(wc -l <"$part_surface" | awk '{print $1}')
+    spec_count=$(wc -l <"$keep" | awk '{print $1}')
+
+    tmp_r="$(_tmp)"
+    _pad() { printf '%-12s' "$1"; }
+    {
+        printf -- '─── THREDR RECEIPT · link split · %s ───\n' "$part"
+        printf '  %s%s\n'         "$(_pad partition)" "$part"
+        printf '  %s%s\n'         "$(_pad artifact)"  "$(basename "$out")"
+        printf '  %s%s bytes\n'   "$(_pad size)"      "$out_size"
+        printf '  %s%s\n'         "$(_pad sha256)"    "$out_sha"
+        printf '  %s%s exported / %s requested\n' \
+            "$(_pad surface)" "$sym_count" "$spec_count"
+        printf '  %s%s\n'         "$(_pad built)"     "$(_utc_iso)"
+        printf '  %s%s\n'         "$(_pad source_date)" "${SOURCE_DATE_EPOCH:-0}"
+        printf -- '─── source ────────────────────────────────────────────────────\n'
+        printf '  %s\n'           "$artifact"
+        printf '      sha256  %s\n' "$input_sha"
+        printf -- '───────────────────────────────────────────────────────────────\n'
+    } > "$tmp_r"
+    _atomic_mv "$tmp_r" "$part_receipt"
+
+    produced="$produced $out"
+done < "$partitions"
+
+trap - EXIT INT TERM
+rm -rf "$work" "$manifest_parsed" "$partitions" "$input_surface" "$input_names"
+
+_log "split → $part_count partition(s) in $output_dir"
+# shellcheck disable=SC2086
+for o in $produced; do printf '  %s\n' "$o"; done

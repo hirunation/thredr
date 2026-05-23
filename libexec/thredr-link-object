@@ -1,0 +1,90 @@
+#!/bin/sh
+# thredr-link-object — merge multiple .o files into one relocatable super-object.
+#
+# Default path: ld -r (universal — every linker supports partial linking).
+# Optional path: llvm-link on bitcode if THREDR_LLVM_LINK is available and the
+# inputs are LLVM bitcode (.bc). The default ld -r path is what we recommend.
+#
+# Output is a single relocatable .o that can be linked into a final binary.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+# shellcheck source=thredr-env
+. "$THREDR_LIBEXEC/thredr-env"
+
+# ----- flag parsing -----------------------------------------------------------
+output=""
+hide_internal=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output=*)        output="${1#--output=}" ;;
+        --hide-internal)   hide_internal=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr-link-object --output=<file> [--hide-internal] <obj>...
+
+  --output=<file>      destination .o
+  --hide-internal      run objcopy to localize symbols not marked default-visible
+EOF
+            exit 0 ;;
+        --*) _die "link-object: unknown flag: $1" ;;
+        *)   break ;;
+    esac
+    shift
+done
+
+[ -n "$output" ] || _die "link-object: --output is required"
+[ $# -gt 0 ]     || _die "link-object: at least one input object is required"
+[ -n "$THREDR_LD" ] || _die "link-object: no linker found (run 'thredr doctor')"
+
+# ----- partial link via ld -r -------------------------------------------------
+tmp_obj="$(_tmp)"
+trap 'rm -f "$tmp_obj"' EXIT INT TERM
+
+# ld -r emits a relocatable .o that re-merges symbols. We pass the inputs as
+# positional args; word-splitting on extra flags is intentional.
+if ! "$THREDR_LD" -r -o "$tmp_obj" "$@"; then
+    _die "ld -r failed"
+fi
+
+# ----- optional: localize hidden symbols --------------------------------------
+# After partial linking, symbols that were "hidden" in source can still appear
+# global in the merged object (because partial linking re-promotes them).
+# Re-localize them with objcopy.
+if [ "$hide_internal" = "1" ]; then
+    if ! _have objcopy; then
+        _warn "--hide-internal requested but objcopy is missing; skipping"
+    else
+        # Extract default-visible names (type V/W/T uppercase) and localize the rest.
+        # nm letters: uppercase = global, lowercase = local. We want to keep
+        # symbols marked with __attribute__((visibility("default"))) global;
+        # that visibility survives partial linking as STV_DEFAULT, but nm
+        # doesn't distinguish STV_HIDDEN from STV_DEFAULT directly. We use a
+        # conservative heuristic: keep T (text/code global), localize D/B
+        # data/bss globals. Users with finer-grained needs should pass a
+        # symbol list via objcopy directly.
+        keep="$(_tmp)"
+        trap 'rm -f "$tmp_obj" "$keep"' EXIT INT TERM
+        LC_ALL=C nm --defined-only --extern-only "$tmp_obj" \
+            | awk '$2 == "T" || $2 == "W" { print $3 }' \
+            | LC_ALL=C sort -u > "$keep"
+        # objcopy --keep-global-symbols-file takes a file of names to keep global;
+        # everything else becomes local.
+        objcopy --keep-global-symbols="$keep" "$tmp_obj" "$tmp_obj.localized"
+        _atomic_mv "$tmp_obj.localized" "$tmp_obj"
+        rm -f "$keep"
+        trap 'rm -f "$tmp_obj"' EXIT INT TERM
+    fi
+fi
+
+_atomic_mv "$tmp_obj" "$output"
+trap - EXIT INT TERM
+
+# Output a one-line summary on stdout so callers can capture it.
+printf '%s\n' "$output"

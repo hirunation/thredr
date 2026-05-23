@@ -1,0 +1,174 @@
+#!/bin/sh
+# thredr-init — scaffold a new thredr project.
+#
+# Creates:
+#   thredr.toml                — config
+#   materials/<name>.c         — sample source
+#   materials/<name>.h         — sample header (demos header-aware caching)
+#   surface.toml.example       — example surface lock (not activated by default)
+#   .gitignore                 — ignores .thredr/ and build/
+#
+# Refuses to clobber existing files unless --force.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+# ----- flag parsing -----------------------------------------------------------
+force=0
+name="hello"
+dir="."
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --force)    force=1 ;;
+        --name=*)   name="${1#--name=}" ;;
+        --dir=*)    dir="${1#--dir=}" ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr init [--name=<lib>] [--dir=<path>] [--force]
+
+  --name=<lib>   library name; drives both thredr.toml [project].name
+                 and the materials/<name>.{c,h} scaffold filenames
+  --dir=<path>   directory to scaffold into (default: .)
+  --force        overwrite existing files
+EOF
+            exit 0 ;;
+        *) _die "init: unknown flag: $1" ;;
+    esac
+    shift
+done
+
+# Validate <name>: must be a C identifier so it can appear in source files
+# and the resulting lib<name>.a name is a sensible filename.
+case "$name" in
+    ""|*[!A-Za-z0-9_]*|[0-9]*)
+        _die "init: --name must be a valid C identifier (got: $name)" ;;
+esac
+
+mkdir -p "$dir"
+cd "$dir"
+
+# Refuse to clobber unless --force.
+_check_clobber() {
+    target="$1"
+    if [ -e "$target" ] && [ "$force" != "1" ]; then
+        _die "$target already exists (use --force to overwrite)"
+    fi
+}
+
+src_c="materials/${name}.c"
+src_h="materials/${name}.h"
+
+for f in thredr.toml "$src_c" "$src_h" surface.toml.example; do
+    _check_clobber "$f"
+done
+
+mkdir -p materials
+
+# ----- thredr.toml ------------------------------------------------------------
+cat > thredr.toml <<EOF
+# thredr.toml — project config
+# Layered precedence: flags > THREDR_* env > this file > profile defaults.
+
+[project]
+name    = "$name"
+version = "0.1.0"
+
+[build]
+profile   = "default"      # default | debug | freestanding
+materials = "./materials"
+output    = "./build"
+
+[surface]
+# Uncomment to enforce a locked symbol surface.
+# lock = "./surface.lock"
+
+[toolchain]
+cc = "auto"                # auto | clang | gcc | path/to/cc
+ar = "auto"
+ld = "auto"
+EOF
+
+# ----- materials/<name>.h -----------------------------------------------------
+cat > "$src_h" <<EOF
+/* ${name}.h — public surface of lib${name}. */
+#ifndef ${name}_H
+#define ${name}_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The one public function. Default visibility — explicit, since the build
+   profile uses -fvisibility=hidden. */
+__attribute__((visibility("default")))
+int ${name}_add(int a, int b);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
+EOF
+
+# ----- materials/<name>.c -----------------------------------------------------
+cat > "$src_c" <<EOF
+/* ${name}.c — sample thredr material. */
+#include "${name}.h"
+
+/* This one is intentionally NOT exported. With -fvisibility=hidden it stays
+   internal; thredr-surface-scan should never see it. */
+static int internal_helper(int x) {
+    return x + 1;
+}
+
+int ${name}_add(int a, int b) {
+    return internal_helper(a) + internal_helper(b) - 2;
+}
+EOF
+
+# ----- surface.toml.example ---------------------------------------------------
+# Note: surface.lock format is one symbol per line plus a type letter, which
+# is what thredr-surface-scan emits. The .toml.example here is documentation
+# of intent only; users generate the real surface.lock by running:
+#   thredr surface lock <artifact>
+cat > surface.toml.example <<EOF
+# surface.toml.example — illustrative only. The real surface.lock is the
+# raw output of 'thredr surface lock' and is one symbol per line:
+#
+#     ${name}_add T
+#
+# Use 'thredr surface lock build/lib${name}.a > surface.lock' to generate.
+# Use 'thredr surface verify build/lib${name}.a' to check on every build.
+EOF
+
+# ----- .gitignore -------------------------------------------------------------
+if [ ! -e .gitignore ] || [ "$force" = "1" ]; then
+    cat > .gitignore <<'EOF'
+# thredr state
+.thredr/
+build/
+
+# editor noise
+.vscode/
+.idea/
+*.swp
+EOF
+fi
+
+# ----- summary ----------------------------------------------------------------
+printf '\n'
+printf '%sthredr init%s  scaffolded %s%s%s\n' "$_C_BOLD" "$_C_RESET" "$_C_ORANGE" "$name" "$_C_RESET"
+printf '\n'
+printf '  %screated%s\n' "$_C_DIM" "$_C_RESET"
+printf '    thredr.toml\n'
+printf '    %s\n' "$src_h"
+printf '    %s\n' "$src_c"
+printf '    surface.toml.example\n'
+printf '    .gitignore\n'
+printf '\n'
+printf '  %snext%s\n' "$_C_DIM" "$_C_RESET"
+printf '    thredr doctor                  # confirm the toolchain is ready\n'
+printf '    thredr build --type=static     # produce build/lib%s.a\n' "$name"
+printf '    thredr surface scan build/lib%s.a\n' "$name"
+printf '\n'

@@ -1,0 +1,70 @@
+#!/bin/sh
+# thredr-surface-scan — extract the exported symbol surface of an artifact.
+#
+# Output: one symbol per line, "<name> <type>", LC_ALL=C sorted, unique.
+# Type letters follow nm conventions (T=text/code, D=data, B=bss, R=rodata,
+# W=weak text, V=weak data, ...). Lowercase = local (shouldn't appear here).
+#
+# Cat this file: the entire extraction is one pipeline.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+artifact=""
+json=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --json) json=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr surface scan [--json] <artifact>
+
+Emit the exported symbol surface. Default: "<symbol> <type>" lines.
+With --json, emit a JSON array of {name, type} objects.
+EOF
+            exit 0 ;;
+        --*) _die "surface scan: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "surface scan: missing artifact argument"
+[ -f "$artifact" ] || _die "surface scan: not a file: $artifact"
+_have nm           || _die "surface scan: nm not found (run 'thredr doctor')"
+
+# Different artifact types need slightly different nm flags. We probe by
+# extension; --defined-only and --extern-only are universal.
+nm_flags="--defined-only --extern-only"
+case "$artifact" in
+    *.so|*.so.*) nm_flags="-D $nm_flags" ;;  # dynamic symbols for shared libs
+esac
+
+# Single raw extraction; format depends on $json.
+# shellcheck disable=SC2086
+raw=$(LC_ALL=C nm $nm_flags "$artifact" 2>/dev/null \
+    | awk '
+        # nm output: <address> <type> <name>
+        # Skip empty addresses (undefined entries that slipped through --defined-only).
+        NF >= 3 { printf "%s %s\n", $3, $2 }
+    ' \
+    | LC_ALL=C sort -u)
+
+if [ "$json" = "1" ]; then
+    # Hand-build a JSON array. Symbol names are valid C identifiers, so they
+    # don't need escaping in practice; we escape backslash and quote anyway.
+    printf '['
+    first=1
+    printf '%s\n' "$raw" | while IFS=' ' read -r sym type; do
+        [ -z "$sym" ] && continue
+        [ "$first" = "1" ] || printf ','
+        esc=$(printf '%s' "$sym" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        printf '{"name":"%s","type":"%s"}' "$esc" "$type"
+        first=0
+    done
+    printf ']\n'
+else
+    printf '%s\n' "$raw"
+fi

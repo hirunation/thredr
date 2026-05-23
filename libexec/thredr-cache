@@ -1,0 +1,222 @@
+#!/bin/sh
+# thredr-cache — inspect and prune the global compile cache.
+#
+# thredr-compile stores cached .o files at $THREDR_CACHE_DIR (default
+# $XDG_CACHE_HOME/thredr or ~/.cache/thredr), keyed by sha256 over
+# (cc version + flags + source + headers). Cache hits are free; cache
+# misses recompile. Over time the cache grows unboundedly — this
+# command makes it inspectable and prunable.
+#
+#   thredr cache              show stats
+#   thredr cache list         detailed listing (size + age per entry)
+#   thredr cache prune        remove entries older than 30 days (default)
+#     --older-than=Nd         remove entries older than N days
+#     --max-size=NM           prune oldest until total ≤ N megabytes
+#     --all                   wipe the entire cache
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+# Resolve cache dir without going through thredr-env (no profile needed).
+cache_dir="${THREDR_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/thredr}"
+
+sub="${1:-stats}"
+[ $# -gt 0 ] && shift
+
+case "$sub" in
+    --help|-h|help)
+        cat <<'EOF'
+Usage: thredr cache [stats|list|prune] [flags...]
+
+  stats     (default) show cache size, entry count, oldest, newest
+  list      detailed per-entry listing (size + age)
+  prune     remove entries to reclaim space
+    --older-than=Nd    remove entries older than N days (default 30)
+    --max-size=NM      prune oldest until total cache ≤ N megabytes
+    --all              wipe the entire cache
+
+  The cache lives at $XDG_CACHE_HOME/thredr (or ~/.cache/thredr).
+  Override with THREDR_CACHE_DIR.
+EOF
+        exit 0 ;;
+esac
+
+# ----- helpers ----------------------------------------------------------------
+
+# _entries → emit one "<epoch_seconds> <bytes> <path>" line per cache file,
+# newest first. Empty if the cache doesn't exist.
+_entries() {
+    [ -d "$cache_dir" ] || return 0
+    find "$cache_dir" -maxdepth 1 -type f -name '*.o' 2>/dev/null \
+        | while IFS= read -r f; do
+            mtime=$(date -u -r "$f" +%s 2>/dev/null \
+                    || stat -c %Y "$f" 2>/dev/null \
+                    || echo 0)
+            size=$(_filesize "$f")
+            printf '%s %s %s\n' "$mtime" "$size" "$f"
+        done \
+        | LC_ALL=C sort -rn
+}
+
+_human_size() {
+    # Argument: bytes. Output: "12.3 MB" or "456 KB" or "789 B".
+    awk -v b="$1" 'BEGIN {
+        if (b >= 1024*1024*1024) printf "%.2f GB", b/1024/1024/1024
+        else if (b >= 1024*1024)  printf "%.2f MB", b/1024/1024
+        else if (b >= 1024)       printf "%.2f KB", b/1024
+        else                       printf "%d B",   b
+    }'
+}
+
+_human_age() {
+    # Argument: epoch seconds. Output: "3 days ago", "2 hours ago", etc.
+    now=$(date -u +%s 2>/dev/null || echo 0)
+    diff=$((now - $1))
+    awk -v d="$diff" 'BEGIN {
+        if (d < 60)        printf "%d sec",  d
+        else if (d < 3600) printf "%d min",  d/60
+        else if (d < 86400) printf "%d hr",  d/3600
+        else                printf "%d day", d/86400
+    }'
+}
+
+# ----- stats (default sub) ----------------------------------------------------
+if [ "$sub" = "stats" ] || [ "$sub" = "" ]; then
+    if [ ! -d "$cache_dir" ]; then
+        printf '\n  %sTHREDR CACHE%s  %s%s%s\n\n  cache directory does not exist yet.\n\n' \
+            "$_C_BOLD" "$_C_RESET" "$_C_DIM" "$cache_dir" "$_C_RESET"
+        exit 0
+    fi
+
+    entries=$(_entries)
+    count=$(printf '%s\n' "$entries" | grep -c '.' || true)
+    if [ "$count" = "0" ]; then
+        printf '\n  %sTHREDR CACHE%s  %s%s%s\n\n  cache is empty.\n\n' \
+            "$_C_BOLD" "$_C_RESET" "$_C_DIM" "$cache_dir" "$_C_RESET"
+        exit 0
+    fi
+
+    total_bytes=$(printf '%s\n' "$entries" | awk '{s+=$2} END {print s+0}')
+    newest_mtime=$(printf '%s\n' "$entries" | head -n1 | awk '{print $1}')
+    oldest_mtime=$(printf '%s\n' "$entries" | tail -n1 | awk '{print $1}')
+
+    printf '\n  %sTHREDR CACHE%s  %s%s%s\n' \
+        "$_C_BOLD" "$_C_RESET" "$_C_DIM" "$cache_dir" "$_C_RESET"
+    printf '\n'
+    _row() { printf '  %s%-10s%s %s\n' "$_C_DIM" "$1" "$_C_RESET" "$2"; }
+    _row "entries"  "$count cached objects"
+    _row "size"     "$(_human_size "$total_bytes")"
+    _row "newest"   "$(_human_age "$newest_mtime") ago"
+    _row "oldest"   "$(_human_age "$oldest_mtime") ago"
+    printf '\n'
+    printf '  %srun '\''thredr cache prune'\'' to remove entries older than 30 days%s\n\n' \
+        "$_C_DIM" "$_C_RESET"
+    exit 0
+fi
+
+# ----- list -------------------------------------------------------------------
+if [ "$sub" = "list" ]; then
+    if [ ! -d "$cache_dir" ] || [ -z "$(_entries)" ]; then
+        printf '  cache is empty.\n'
+        exit 0
+    fi
+    _entries | while IFS=' ' read -r mtime bytes path; do
+        printf '  %-22s  %-10s  %s\n' \
+            "$(_human_age "$mtime") ago" \
+            "$(_human_size "$bytes")" \
+            "$(basename "$path")"
+    done
+    exit 0
+fi
+
+# ----- prune ------------------------------------------------------------------
+if [ "$sub" = "prune" ]; then
+    older_than_days=30
+    max_size_mb=""
+    all=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --older-than=*) older_than_days="${1#--older-than=}"
+                            older_than_days="${older_than_days%d}" ;;
+            --max-size=*)   max_size_mb="${1#--max-size=}"
+                            max_size_mb="${max_size_mb%M}" ;;
+            --all)          all=1 ;;
+            --help|-h)
+                cat <<'EOF'
+Usage: thredr cache prune [--older-than=Nd | --max-size=NM | --all]
+EOF
+                exit 0 ;;
+            *) _die "cache prune: unknown flag: $1" ;;
+        esac
+        shift
+    done
+
+    if [ ! -d "$cache_dir" ]; then
+        printf '  cache directory does not exist; nothing to prune.\n'
+        exit 0
+    fi
+
+    export THREDR_STAGE="cache"
+
+    if [ "$all" = "1" ]; then
+        before=$(_entries | awk '{s+=$2} END {print s+0}')
+        rm -rf "$cache_dir"
+        _log "removed entire cache · freed $(_human_size "$before")"
+        exit 0
+    fi
+
+    if [ -n "$max_size_mb" ]; then
+        # Prune oldest first until total ≤ max_size_mb.
+        max_bytes=$((max_size_mb * 1024 * 1024))
+        total=$(_entries | awk '{s+=$2} END {print s+0}')
+        removed=0
+        freed=0
+        # Iterate from oldest (tac the sort, which is newest-first).
+        _entries | awk '{print}' | tac 2>/dev/null \
+            | (
+                while IFS=' ' read -r mtime bytes path; do
+                    [ -z "$path" ] && continue
+                    if [ "$total" -le "$max_bytes" ]; then break; fi
+                    rm -f "$path"
+                    removed=$((removed + 1))
+                    freed=$((freed + bytes))
+                    total=$((total - bytes))
+                done
+                printf '%d %d\n' "$removed" "$freed"
+            ) > /tmp/.thredr_prune.$$
+        read -r removed freed < /tmp/.thredr_prune.$$
+        rm -f /tmp/.thredr_prune.$$
+        _log "max-size $(_human_size "$max_bytes") · removed $removed entries · freed $(_human_size "$freed")"
+        exit 0
+    fi
+
+    # Default: --older-than (days).
+    cutoff=$(date -u +%s 2>/dev/null || echo 0)
+    cutoff=$((cutoff - older_than_days * 86400))
+    removed=0
+    freed=0
+    _entries | (
+        while IFS=' ' read -r mtime bytes path; do
+            [ -z "$path" ] && continue
+            if [ "$mtime" -lt "$cutoff" ]; then
+                rm -f "$path"
+                removed=$((removed + 1))
+                freed=$((freed + bytes))
+            fi
+        done
+        printf '%d %d\n' "$removed" "$freed"
+    ) > /tmp/.thredr_prune.$$
+    read -r removed freed < /tmp/.thredr_prune.$$
+    rm -f /tmp/.thredr_prune.$$
+
+    if [ "$removed" = "0" ]; then
+        _log "older-than ${older_than_days}d · nothing to prune"
+    else
+        _log "older-than ${older_than_days}d · removed $removed entries · freed $(_human_size "$freed")"
+    fi
+    exit 0
+fi
+
+_die "cache: unknown subcommand: $sub"

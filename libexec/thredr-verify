@@ -1,0 +1,121 @@
+#!/bin/sh
+# thredr-verify — re-run a build in a fresh workspace and prove the artifact
+# is byte-identical. This is the reproducibility receipt.
+#
+# Procedure:
+#   1. Take an artifact path (and its receipt for inputs)
+#   2. Copy the working tree (sans .thredr/ and build/) to a tmp workspace
+#   3. Pin SOURCE_DATE_EPOCH to the one recorded in the receipt
+#   4. Re-run thredr build with the same --type
+#   5. Hash both artifacts and compare
+#
+# Exit codes:
+#   0  bit-identical (deterministic ✓)
+#   1  drift detected
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+artifact=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr verify <artifact>
+
+Re-runs the build in a fresh workspace and compares bytes.
+EOF
+            exit 0 ;;
+        --*) _die "verify: unknown flag: $1" ;;
+        *)   artifact="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$artifact" ] || _die "verify: missing artifact argument"
+[ -f "$artifact" ] || _die "verify: not a file: $artifact"
+
+original_sha=$(_sha256 "$artifact")
+basename_art=$(basename "$artifact")
+
+# Look up the receipt for the original build params.
+receipt_dir="${THREDR_STATE_DIR:-.thredr}/receipts"
+slsa="$receipt_dir/${basename_art}.slsa.json"
+[ -f "$slsa" ] || _die "verify: no SLSA receipt at $slsa (build the artifact first)"
+
+if _have jq; then
+    sde=$(jq -r '.predicate.buildDefinition.externalParameters.sourceDateEpoch // "0"' "$slsa")
+    profile=$(jq -r '.predicate.buildDefinition.externalParameters.profile // "default"' "$slsa")
+else
+    sde=0
+    profile=default
+fi
+
+# Determine type from filename.
+case "$basename_art" in
+    *.super.o)   type=object ;;
+    lib*.a)      type=static ;;
+    lib*.so*)    type=shared ;;
+    *)           _die "verify: cannot guess --type from $basename_art" ;;
+esac
+
+# Fresh workspace.
+ws=$(_tmpdir)
+trap 'rm -rf "$ws"' EXIT INT TERM
+
+export THREDR_STAGE="verify"
+_log "cloning workspace to $ws"
+# tar is the most portable "copy with exclusion" recipe.
+tar -cf - --exclude='.thredr' --exclude='build' --exclude="$ws" . | tar -xf - -C "$ws"
+
+_log "rebuilding in fresh workspace (profile=$profile, type=$type, SOURCE_DATE_EPOCH=$sde)"
+(
+    cd "$ws"
+    export SOURCE_DATE_EPOCH="$sde"
+    export THREDR_HOME="$THREDR_HOME"
+    "$THREDR_HOME/bin/thredr" build --type="$type" --profile="$profile" >/dev/null
+)
+
+rebuilt="$ws/build/$basename_art"
+[ -f "$rebuilt" ] || _die "verify: rebuild did not produce $rebuilt"
+rebuilt_sha=$(_sha256 "$rebuilt")
+
+printf '\n'
+if [ "$original_sha" = "$rebuilt_sha" ]; then
+    printf '  %s✓ DETERMINISTIC%s  %s%s%s\n' \
+        "$_C_GREEN" "$_C_RESET" "$_C_BOLD" "$original_sha" "$_C_RESET"
+    printf '\n'
+    exit 0
+fi
+
+printf '  %s✗ DRIFT DETECTED%s\n' "$_C_RED" "$_C_RESET"
+printf '    %soriginal:%s %s\n' "$_C_DIM" "$_C_RESET" "$original_sha"
+printf '    %srebuilt: %s %s\n' "$_C_DIM" "$_C_RESET" "$rebuilt_sha"
+printf '\n    %sfirst byte differences:%s\n' "$_C_DIM" "$_C_RESET"
+cmp -l "$artifact" "$rebuilt" 2>/dev/null | head -10 \
+    | awk '{ printf "      @0x%06x: %s -> %s\n", $1-1, $2, $3 }'
+
+# If diffoscope is available, offer the deep-diff invocation. Diffoscope is
+# THE reproducible-builds.org tool for explaining what differs between two
+# binaries; pointing the user at it is far more useful than us writing a
+# half-baked binary differ.
+if _have diffoscope; then
+    printf '\n    %sfor a full structural diff:%s\n' "$_C_DIM" "$_C_RESET"
+    printf '      diffoscope %s %s\n' "$artifact" "$rebuilt"
+elif _have apt; then
+    printf '\n    %sinstall diffoscope for a full structural diff:%s\n' "$_C_DIM" "$_C_RESET"
+    printf '      sudo apt install diffoscope && diffoscope %s %s\n' "$artifact" "$rebuilt"
+fi
+
+# Preserve the rebuilt artifact for forensics. The default trap rms the
+# workspace, which destroys evidence. Save just the rebuilt artifact next
+# to the original so the diffoscope hint above is actually runnable.
+forensics_dir=".thredr/drift"
+mkdir -p "$forensics_dir"
+cp "$rebuilt" "$forensics_dir/$basename_art.rebuilt"
+printf '\n    %srebuilt artifact preserved at:%s\n      %s\n\n' \
+    "$_C_DIM" "$_C_RESET" "$forensics_dir/$basename_art.rebuilt"
+exit 1

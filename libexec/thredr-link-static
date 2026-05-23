@@ -1,0 +1,59 @@
+#!/bin/sh
+# thredr-link-static — produce a deterministic static archive (.a).
+#
+# Uses 'ar Dcr' (D = deterministic: timestamps=0, uid=0, gid=0, mode=644).
+# Output filename is lib<name>.a; users can override with --output.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+# shellcheck source=thredr-env
+. "$THREDR_LIBEXEC/thredr-env"
+
+# ----- flag parsing -----------------------------------------------------------
+output=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output=*) output="${1#--output=}" ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr-link-static --output=<lib*.a> <obj>...
+
+Produces a deterministic static archive. Inputs are .o files.
+EOF
+            exit 0 ;;
+        --*) _die "link-static: unknown flag: $1" ;;
+        *)   break ;;
+    esac
+    shift
+done
+
+[ -n "$output" ] || _die "link-static: --output is required"
+[ $# -gt 0 ]     || _die "link-static: at least one input object is required"
+[ -n "$THREDR_AR" ] || _die "link-static: no archiver found (run 'thredr doctor')"
+
+mkdir -p "$(dirname "$output")"
+tmp_ar="$(_tmpdir)/$(basename "$output")"
+trap 'rm -rf "$(dirname "$tmp_ar")"' EXIT INT TERM
+
+# THREDR_AR_FLAGS comes from _determinism.env (default: Dcr).
+# Some BSD ars don't grok 'D'; fall back if it fails.
+if ! "$THREDR_AR" "$THREDR_AR_FLAGS" "$tmp_ar" "$@" 2>/dev/null; then
+    _warn "$THREDR_AR doesn't accept '$THREDR_AR_FLAGS'; falling back to 'cr' (output may not be byte-deterministic)"
+    "$THREDR_AR" cr "$tmp_ar" "$@" || _die "ar failed"
+fi
+
+# ranlib if present (some ars need it; deterministic ar doesn't, but harmless)
+if _have ranlib; then
+    ranlib -D "$tmp_ar" 2>/dev/null || ranlib "$tmp_ar" 2>/dev/null || true
+fi
+
+_atomic_mv "$tmp_ar" "$output"
+trap - EXIT INT TERM
+
+printf '%s\n' "$output"

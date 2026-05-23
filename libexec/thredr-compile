@@ -1,0 +1,137 @@
+#!/bin/sh
+# thredr-compile — compile one C source into one object file.
+#
+# Cache key is a sha256 over:
+#   - the CC version string
+#   - the resolved profile + determinism + extra cflags
+#   - the source file contents
+#   - the contents of every header it #includes (via cc -MM)
+#
+# Cache writes are atomic: compile to a tmp file, then mv into the cache.
+# A SIGINT mid-compile cannot leave a half-written object behind.
+#
+# Cat this file to see the full cache and compile model — there is no
+# magic hidden anywhere else.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+THREDR_HOME="${THREDR_HOME:-$(cd "$THREDR_LIBEXEC/.." && pwd)}"
+THREDR_SHARE="${THREDR_SHARE:-$THREDR_HOME/share}"
+export THREDR_LIBEXEC THREDR_HOME THREDR_SHARE
+
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+# shellcheck source=thredr-env
+. "$THREDR_LIBEXEC/thredr-env"
+
+# ----- flag parsing -----------------------------------------------------------
+output_dir=""
+extra_cflags=""
+src=""
+quiet=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output-dir=*) output_dir="${1#--output-dir=}" ;;
+        --cflags=*)     extra_cflags="${1#--cflags=}" ;;
+        --quiet)        quiet=1 ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: thredr-compile --output-dir=<dir> [--cflags="..."] [--quiet] <source.c>
+
+Compile one C source. Honors THREDR_PROFILE, THREDR_CC, THREDR_CACHE.
+Emits <output-dir>/<basename-without-.c>.o.
+EOF
+            exit 0 ;;
+        --*) _die "compile: unknown flag: $1" ;;
+        *)   src="$1" ;;
+    esac
+    shift
+done
+
+[ -n "$src" ]        || _die "compile: missing source argument"
+[ -f "$src" ]        || _die "compile: not a file: $src"
+[ -n "$output_dir" ] || _die "compile: --output-dir is required"
+[ -n "$THREDR_CC" ]  || _die "compile: no C compiler found (run 'thredr doctor')"
+
+mkdir -p "$output_dir"
+
+# ----- assemble flags ---------------------------------------------------------
+# Order matters: determinism flags first (their -prefix-map=$(pwd)=. anchors
+# the rest), then profile flags, then user extras.
+cflags="$THREDR_CFLAGS_DETERMINISM $THREDR_CFLAGS_PROFILE $extra_cflags"
+
+# ----- cache key construction -------------------------------------------------
+# We hash a transcript that is byte-identical across runs when the build
+# inputs are identical. The transcript itself is never written to disk.
+
+base="$(basename "$src" .c)"
+obj_out="$output_dir/$base.o"
+
+if [ "${THREDR_CACHE:-on}" != "off" ]; then
+    mkdir -p "$THREDR_CACHE_DIR"
+
+    # Header discovery via cc -MM. We tolerate failure (e.g. unusual TU) and
+    # fall back to source-only hashing, with a single warning.
+    deps_tmp="$(_tmp)"
+    trap 'rm -f "$deps_tmp"' EXIT INT TERM
+    # $cflags is intentionally unquoted so the shell word-splits it.
+    # shellcheck disable=SC2086
+    if "$THREDR_CC" -MM $cflags "$src" >"$deps_tmp" 2>/dev/null; then
+        # Lines look like:  hello.o: hello.c hello.h
+        # Normalize: drop the target, drop line-continuations, one path per line.
+        headers=$(sed 's/^[^:]*://; s/\\$//' "$deps_tmp" \
+                    | tr ' \t' '\n' \
+                    | grep -v '^$' \
+                    | LC_ALL=C sort -u)
+    else
+        _warn "cc -MM failed for $src; cache will not track header changes"
+        headers="$src"
+    fi
+
+    # Build the cache key transcript on stdin to sha256sum.
+    cache_key=$( {
+        printf 'cc=%s\n' "$("$THREDR_CC" --version 2>/dev/null | head -n1)"
+        printf 'cflags=%s\n' "$cflags"
+        printf 'src=%s\n' "$src"
+        # Hash each input file's content.
+        printf '%s\n' "$headers" | while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            printf '%s %s\n' "$(_sha256 "$f")" "$f"
+        done
+    } | _hash_stream )
+
+    cache_path="$THREDR_CACHE_DIR/$cache_key.o"
+    rm -f "$deps_tmp"
+    trap - EXIT INT TERM
+
+    if [ -f "$cache_path" ]; then
+        cp "$cache_path" "$obj_out"
+        if [ "$quiet" != "1" ]; then
+            printf '  %s↺%s  %s%s%s %s(cached)%s\n' \
+                "$_C_DIM" "$_C_RESET" \
+                "$_C_BOLD" "$src" "$_C_RESET" \
+                "$_C_DIM" "$_C_RESET"
+        fi
+        exit 0
+    fi
+fi
+
+# ----- compile (cache miss or cache off) --------------------------------------
+tmp_obj="$(_tmp)"
+trap 'rm -f "$tmp_obj"' EXIT INT TERM
+
+# shellcheck disable=SC2086  # we want word-splitting on $cflags here
+if ! "$THREDR_CC" $cflags -c "$src" -o "$tmp_obj"; then
+    _die "compile failed: $src"
+fi
+
+# Atomic move into both the final output and the cache.
+_atomic_mv "$tmp_obj" "$obj_out"
+if [ "${THREDR_CACHE:-on}" != "off" ] && [ -n "${cache_path:-}" ]; then
+    cp "$obj_out" "${cache_path}.tmp" && _atomic_mv "${cache_path}.tmp" "$cache_path"
+fi
+trap - EXIT INT TERM
+
+if [ "$quiet" != "1" ]; then
+    printf '  %s→%s  %s%s%s\n' "$_C_GREEN" "$_C_RESET" "$_C_BOLD" "$src" "$_C_RESET"
+fi

@@ -1,0 +1,62 @@
+#!/bin/sh
+# thredr-link — namespace dispatcher for link operations.
+#
+# The build-time primitives (object | static | shared) are the same ones
+# 'thredr build' calls internally; you can drive them by hand here too.
+# The higher-level operations (compose | wrap | restrict | split) act on
+# already-built artifacts and preserve thredr's surface + receipt contract.
+#
+#   thredr link object   --output=<file>  <obj>...
+#   thredr link static   --output=<lib>   <obj>...
+#   thredr link shared   --output-dir=<d> --name=<n>  <obj>...
+#   thredr link compose  --output=<art>   <artifact>...
+#   thredr link wrap     [--as-version=v] [--seal]    <artifact>
+#   thredr link restrict --surface=<file> --output=<art>  <artifact>
+#   thredr link split    --manifest=<file> --output-dir=<dir> <artifact>
+#
+# Sub-scripts live in libexec/thredr-link-<sub>.
+set -eu
+
+THREDR_LIBEXEC="${THREDR_LIBEXEC:-$(cd "$(dirname "$0")" && pwd)}"
+# shellcheck source=_common.sh
+. "$THREDR_LIBEXEC/_common.sh"
+
+sub="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$sub" in
+    object|static|shared|compose|wrap|restrict|split)
+        exec "$THREDR_LIBEXEC/thredr-link-$sub" "$@" ;;
+    ""|--help|-h|help)
+        cat <<EOF
+
+  ${_C_BOLD}thredr link${_C_RESET} — link-layer operations on artifacts
+
+  ${_C_BOLD}BUILD-TIME PRIMITIVES${_C_RESET} (also driven by ${_C_ORANGE}thredr build${_C_RESET})
+    ${_C_ORANGE}object${_C_RESET}    fuse .o files into one relocatable .super.o (ld -r)
+    ${_C_ORANGE}static${_C_RESET}    produce a deterministic static archive (ar -D)
+    ${_C_ORANGE}shared${_C_RESET}    produce a shared library with SONAME triplet
+
+  ${_C_BOLD}COMPOSITION${_C_RESET} ${_C_DIM}(post-build, surface + receipt preserved)${_C_RESET}
+    ${_C_ORANGE}compose${_C_RESET}   fuse N thredr artifacts into one, chaining receipts
+    ${_C_ORANGE}split${_C_RESET}     partition one artifact into N along a surface manifest
+
+  ${_C_BOLD}ADMISSION${_C_RESET} ${_C_DIM}(post-build, surface + receipt preserved)${_C_RESET}
+    ${_C_ORANGE}wrap${_C_RESET}      bring a foreign artifact under the receipt model
+    ${_C_ORANGE}restrict${_C_RESET}  trim an artifact's exported surface against a .surface
+
+  ${_C_BOLD}INVERSE PAIRS${_C_RESET}
+    compose ↔ split          composition ↔ decomposition
+    wrap    ↔ restrict       admission   ↔ refinement
+
+  ${_C_BOLD}CONTRACT${_C_RESET}
+    Every link operation writes a receipt to .thredr/receipts/, leaves
+    artifacts deterministic (re-run = byte-identical), and respects
+    .surface files as the symbol-set contract.
+
+  Run ${_C_ORANGE}thredr link <sub> --help${_C_RESET} for per-operation detail.
+
+EOF
+        ;;
+    *) _die "link: unknown subcommand: $sub" ;;
+esac
